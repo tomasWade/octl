@@ -4,6 +4,7 @@
 package shadow
 
 import (
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -404,3 +405,60 @@ func TestMeta_Roundtrip(t *testing.T) {
 
 // 编译期确保 types 依赖被使用（SessionMessages 返回 types.MessagePart）。
 var _ []types.MessagePart
+
+// TestAutoVacuum 新库直接以 auto_vacuum=FULL 落盘；修复前创建的旧库
+// （文件头 mode=0）在 Open 时被一次性 VACUUM 补开。断言用干净连接查
+// PRAGMA（不带 DSN 意向），读的是文件头真实值。
+func TestAutoVacuum(t *testing.T) {
+	dir := t.TempDir()
+
+	// 新库
+	fresh := filepath.Join(dir, "fresh.db")
+	d, err := Open(fresh)
+	if err != nil {
+		t.Fatalf("open fresh: %v", err)
+	}
+	_ = d.Close()
+	if mode := pragmaAutoVacuum(t, fresh); mode != 1 {
+		t.Errorf("fresh db auto_vacuum = %d, want 1 (FULL)", mode)
+	}
+
+	// 旧库：绕过 Open 的 DSN（无 auto_vacuum 意向）造一个 mode=0 的库
+	legacy := filepath.Join(dir, "legacy.db")
+	raw, err := sql.Open("sqlite", legacy+"?_pragma=journal_mode(WAL)")
+	if err != nil {
+		t.Fatalf("open legacy raw: %v", err)
+	}
+	if _, err := raw.Exec(`CREATE TABLE t (id TEXT PRIMARY KEY)`); err != nil {
+		t.Fatalf("seed legacy: %v", err)
+	}
+	_ = raw.Close()
+	if mode := pragmaAutoVacuum(t, legacy); mode != 0 {
+		t.Fatalf("legacy fixture auto_vacuum = %d, want 0 before fix", mode)
+	}
+
+	// Open 触发一次性 VACUUM 补开
+	d2, err := Open(legacy)
+	if err != nil {
+		t.Fatalf("open legacy: %v", err)
+	}
+	_ = d2.Close()
+	if mode := pragmaAutoVacuum(t, legacy); mode != 1 {
+		t.Errorf("legacy db auto_vacuum = %d after Open, want 1 (FULL)", mode)
+	}
+}
+
+// pragmaAutoVacuum 用无意向的干净连接查询库文件的 auto_vacuum 模式。
+func pragmaAutoVacuum(t *testing.T, path string) int {
+	t.Helper()
+	handle, err := sql.Open("sqlite", path+"?mode=ro")
+	if err != nil {
+		t.Fatalf("open ro: %v", err)
+	}
+	defer func() { _ = handle.Close() }()
+	var mode int
+	if err := handle.QueryRow(`PRAGMA auto_vacuum`).Scan(&mode); err != nil {
+		t.Fatalf("pragma auto_vacuum: %v", err)
+	}
+	return mode
+}

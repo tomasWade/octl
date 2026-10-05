@@ -7,7 +7,9 @@ package shadow
 
 import (
 	"database/sql"
+	"encoding/binary"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -104,6 +106,9 @@ CREATE TABLE IF NOT EXISTS meta (
 
 // Open 打开（必要时创建）影子库。父目录自动创建；启用 WAL 与
 // busy_timeout，写负载极小（低频增量对账），同步策略 NORMAL 足够。
+// auto_vacuum=FULL：影子库写多删多（快照落盘 + purge 真删），不开的话
+// 文件只增不减，与 opencode.db 的虚胖同病；既有库由 ensureAutoVacuum
+// 一次性 VACUUM 补开。
 // 默认路径由 internal/paths.ShadowDBPath 提供（~/.local/share/octl/shadow.db）：
 // 影子库住在 octl 自己的目录而不是 opencode 的数据目录，它的职责是对抗
 // opencode 世界的删除，不能跟被镜像对象住在同一间屋里。
@@ -111,7 +116,7 @@ func Open(path string) (*DB, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return nil, fmt.Errorf("shadow: mkdir: %w", err)
 	}
-	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)"
+	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=auto_vacuum(FULL)"
 	handle, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("shadow: open: %w", err)
@@ -124,7 +129,53 @@ func Open(path string) (*DB, error) {
 		_ = handle.Close()
 		return nil, fmt.Errorf("shadow: migrate: %w", err)
 	}
+	if err := ensureAutoVacuum(handle, path); err != nil {
+		_ = handle.Close()
+		return nil, fmt.Errorf("shadow: auto_vacuum: %w", err)
+	}
 	return &DB{db: handle, dbPath: path}, nil
+}
+
+// autoVacuumHeaderOffset 是 SQLite 文件头中 auto_vacuum 模式字段（4 字节
+// 大端：0=NONE 1=FULL 2=INCREMENTAL）的偏移。
+const autoVacuumHeaderOffset = 52
+
+// ensureAutoVacuum 保证 auto_vacuum=FULL 已在库文件头生效。DSN pragma
+// 对新库直接生效；既有库（本修复之前创建的）只是设了连接级意向，需要
+// 一次 VACUUM 才落到文件头。影子库很小，一次性 VACUUM 毫秒级，daemon
+// 启动时做无感知。
+// 检测必须读文件头而不是 PRAGMA 查询：DSN 的 auto_vacuum(FULL) 让连接
+// 持有意向标志，PRAGMA auto_vacuum 返回的是意向值，旧库也会查成 1。
+func ensureAutoVacuum(handle *sql.DB, path string) error {
+	mode, err := readAutoVacuumMode(path)
+	if err != nil {
+		return err
+	}
+	if mode == 1 {
+		return nil
+	}
+	if _, err := handle.Exec(`VACUUM`); err != nil {
+		return err
+	}
+	if _, err := handle.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`); err != nil {
+		return err
+	}
+	return nil
+}
+
+// readAutoVacuumMode 直接从库文件头读 auto_vacuum 模式，绕开连接意向。
+// 文件头固定 100 字节，模式字段在偏移 52（与 PRAGMA 查询同一来源）。
+func readAutoVacuumMode(path string) (int, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	head := make([]byte, 100)
+	if _, err := io.ReadFull(f, head); err != nil {
+		return 0, err
+	}
+	return int(binary.BigEndian.Uint32(head[autoVacuumHeaderOffset : autoVacuumHeaderOffset+4])), nil
 }
 
 // migrate 处理既有库的结构升级（CREATE TABLE IF NOT EXISTS 不会给已存在的
