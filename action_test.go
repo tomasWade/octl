@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -400,5 +401,71 @@ func TestResolveActionTargets(t *testing.T) {
 		t.Error("expected error for unmatched input, got nil")
 	} else if !strings.Contains(err.Error(), `"zzz"`) {
 		t.Errorf("error should mention the failing input: %v", err)
+	}
+}
+
+// TestSplitDeleteTargets 验证 delete 专用的两段式解析：活库命中进 targets
+// （按 ID 去重），0 命中进 misses（留给全量池幂等救援），歧义整体失败。
+func TestSplitDeleteTargets(t *testing.T) {
+	cands := []queryCandidate{
+		{id: "ses_s1", title: "Alpha"},
+		{id: "ses_s2", title: "Beta"},
+	}
+
+	targets, misses, err := splitDeleteTargets(cands, []string{"s1", "s2", "ses_s1", "zzz"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(targets) != 2 {
+		t.Errorf("targets = %v, want 2 unique", targets)
+	}
+	if len(misses) != 1 || misses[0] != "zzz" {
+		t.Errorf("misses = %v, want [zzz]", misses)
+	}
+
+	// 歧义：两个候选都含 "s"，必须整体失败而不是进 misses
+	amb := []queryCandidate{{id: "ses_s1"}, {id: "ses_s2"}}
+	if _, _, err := splitDeleteTargets(amb, []string{"s"}); err == nil {
+		t.Error("ambiguous input should fail, got nil")
+	} else if !strings.Contains(err.Error(), "匹配到 2 个") {
+		t.Errorf("error should report ambiguity: %v", err)
+	}
+}
+
+// TestResolveArchivedSessions 验证幂等救援解析：全量池唯一命中 → 已删
+// 目标（按 ID 去重）；仍无命中（笔误）报错且提及输入。
+func TestResolveArchivedSessions(t *testing.T) {
+	full := []queryCandidate{
+		{id: "ses_g1", title: "Gone [deleted]"},
+		{id: "ses_g2", title: "Also [deleted]"},
+	}
+
+	got, err := resolveArchivedSessions(full, []string{"g1", "ses_g2", "g2"})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(got) != 2 {
+		t.Errorf("resolved = %v, want 2 unique", got)
+	}
+
+	if _, err := resolveArchivedSessions(full, []string{"g1", "typo"}); err == nil {
+		t.Error("expected error for unmatched input, got nil")
+	} else if !strings.Contains(err.Error(), `"typo"`) {
+		t.Errorf("error should mention the failing input: %v", err)
+	}
+}
+
+// TestErrSessionNotFoundSentinel 验证 0 命中错误可被 errors.Is 识别，
+// 且对外文本与历史格式一致（调用方/脚本可能按子串匹配）。
+func TestErrSessionNotFoundSentinel(t *testing.T) {
+	_, err := resolveQuerySession([]queryCandidate{{id: "ses_s1"}}, "zzz")
+	if err == nil {
+		t.Fatal("expected error, got nil")
+	}
+	if !errors.Is(err, ErrSessionNotFound) {
+		t.Errorf("errors.Is(ErrSessionNotFound) = false for %v", err)
+	}
+	if got, want := err.Error(), `找不到匹配 "zzz" 的 session`; got != want {
+		t.Errorf("message = %q, want %q", got, want)
 	}
 }

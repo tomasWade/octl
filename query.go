@@ -532,6 +532,11 @@ func fetchQueryCandidates(socketPath string, timeout time.Duration, includeArchi
 	return out, nil
 }
 
+// ErrSessionNotFound 是 resolveQuerySession 0 命中时的哨兵错误。删除类
+// 命令用 errors.Is 识别它做幂等判定（活库查无 ≠ 失败，可能是已删/删除中）。
+// 包装后的错误文本与历史格式完全一致。
+var ErrSessionNotFound = errors.New("找不到匹配")
+
 // resolveQuerySession 用输入做不区分大小写的子串匹配：输入和 session ID
 // 都先转小写再 Contains（输入带不带 ses_ 前缀均可命中）。恰好 1 个命中才
 // 返回；0 个报找不到；多个报歧义并列出候选（最多 20 条）。
@@ -547,7 +552,7 @@ func resolveQuerySession(cands []queryCandidate, input string) (queryCandidate, 
 	case 1:
 		return hits[0], nil
 	case 0:
-		return queryCandidate{}, fmt.Errorf("找不到匹配 %q 的 session", input)
+		return queryCandidate{}, fmt.Errorf("%w %q 的 session", ErrSessionNotFound, input)
 	default:
 		var b strings.Builder
 		fmt.Fprintf(&b, "%q 匹配到 %d 个 session：\n", input, len(hits))

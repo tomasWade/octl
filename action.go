@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -68,10 +69,17 @@ func newActionFlagSet(name string) (*flag.FlagSet, *bool, *string, *int) {
 }
 
 // runActionDelete 处理 "octl delete <sessionId>..."：多参数批量删除，
-// sessionId 支持模糊匹配（全部输入解析成功才执行）；tty 下默认弹出确认
-// 提示（--yes 跳过），非 tty 直接执行。删除请求带 Cascade=true，由 daemon
-// 把目标扩展为"自身 + 全部后代"级联删除，不会留下孤儿 session（该字段
-// 缺省为 false，TUI/sidebar 等既有客户端行为不受影响）。
+// sessionId 支持模糊匹配；tty 下默认弹出确认提示（--yes 跳过），非 tty
+// 直接执行。删除请求带 Cascade=true，由 daemon 把目标扩展为"自身 + 全部
+// 后代"级联删除，不会留下孤儿 session（该字段缺省为 false，TUI/sidebar
+// 等既有客户端行为不受影响）。
+//
+// 幂等语义：daemon 删除前先把目标写入影子库，且执行层的 opencode CLI
+// "Session not found" 已按成功处理（见 manage.DeleteSession）；但级联删除
+// 耗时可达几十秒，期间的重复调用在活库查不到目标，旧版直接报"找不到匹配"
+// 退出 1，造成假失败。现在活库未命中的输入会再到全量池（含影子库）里救援：
+// 唯一命中即视为"已删除/删除中"，按成功跳过不发 RPC；两边都未命中才报错
+// （大概率是输入笔误）。正常路径（全部活库命中）不多花一次查询。
 func runActionDelete(args []string) int {
 	fs, asJSON, socketPath, timeoutSec := newActionFlagSet("delete")
 	assumeYes := fs.Bool("yes", false, "skip the confirmation prompt")
@@ -93,28 +101,66 @@ func runActionDelete(args []string) int {
 	if err != nil {
 		return cliFatal("octl delete", err)
 	}
-	targets, err := resolveActionTargets(cands, positional)
+	targets, misses, err := splitDeleteTargets(cands, positional)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "octl delete: %v\n", err)
 		return queryExitError
 	}
 
-	if !*assumeYes && stdinIsTerminal() {
+	// 幂等救援：活库未命中 → 全量池（活库 + 影子库）里解析；
+	// 唯一命中说明此前已删除（或删除仍在后台执行），按成功跳过。
+	var alreadyGone []queryCandidate
+	if len(misses) > 0 {
+		full, ferr := fetchQueryCandidates(*socketPath, timeout, true)
+		if ferr != nil {
+			return cliFatal("octl delete", ferr)
+		}
+		alreadyGone, err = resolveArchivedSessions(full, misses)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "octl delete: %v\n", err)
+			return queryExitError
+		}
+	}
+
+	if len(targets) > 0 && !*assumeYes && stdinIsTerminal() {
 		if !confirmAction(os.Stderr, os.Stdin, targets) {
 			fmt.Fprintln(os.Stderr, "已取消")
 			return queryExitOK
 		}
 	}
 
-	ids := make([]string, 0, len(targets))
 	titles := map[string]string{}
 	for _, t := range targets {
-		ids = append(ids, t.id)
 		titles[t.id] = t.title
 	}
-	res, err := actionOnce(*socketPath, daemon.ActionMsg{Action: "delete", SessionIDs: ids, Cascade: true}, timeout)
-	if err != nil {
-		return cliFatal("octl delete", err)
+	for _, g := range alreadyGone {
+		titles[g.id] = g.title + "（已删除，幂等跳过）"
+	}
+
+	var res *daemon.ResultMsg
+	if len(targets) > 0 {
+		ids := make([]string, 0, len(targets))
+		for _, t := range targets {
+			ids = append(ids, t.id)
+		}
+		res, err = actionOnce(*socketPath, daemon.ActionMsg{Action: "delete", SessionIDs: ids, Cascade: true}, timeout)
+		if err != nil {
+			return cliFatal("octl delete", err)
+		}
+	} else {
+		// 全部为已删目标：不发 RPC，合成空 result 交给统一渲染。
+		res = &daemon.ResultMsg{Type: "result", Action: "delete"}
+	}
+	// 已删条目并入 result 汇总（--json 消费方看到逐条 Success=true，
+	// 文本模式经 titles 注记"（已删除，幂等跳过）"）。
+	for _, g := range alreadyGone {
+		res.Summary.Results = append(res.Summary.Results, daemon.Result{
+			SessionID: g.id,
+			Action:    "delete",
+			Success:   true,
+		})
+		res.Summary.Total++
+		res.Summary.Succeeded++
 	}
 	return renderActionResult(os.Stdout, res, *asJSON, titles)
 }
@@ -270,6 +316,51 @@ func resolveActionTargets(cands []queryCandidate, inputs []string) ([]queryCandi
 	return out, nil
 }
 
+// splitDeleteTargets 把 delete 的输入按活库候选解析成"待删除 targets"与
+// "未命中 misses"两组（按 ID 去重）。0 命中（errors.Is ErrSessionNotFound）
+// 只记入 misses——可能"已删/删除中"，由调用方拿全量池救援；歧义等多命中
+// 与 resolveActionTargets 一致：整体失败，报错格式相同。
+func splitDeleteTargets(cands []queryCandidate, inputs []string) (targets []queryCandidate, misses []string, err error) {
+	seen := map[string]bool{}
+	for _, in := range inputs {
+		hit, rerr := resolveQuerySession(cands, in)
+		if rerr != nil {
+			if errors.Is(rerr, ErrSessionNotFound) {
+				misses = append(misses, in)
+				continue
+			}
+			return nil, nil, fmt.Errorf("参数 %q: %v", in, rerr)
+		}
+		if seen[hit.id] {
+			continue
+		}
+		seen[hit.id] = true
+		targets = append(targets, hit)
+	}
+	return targets, misses, nil
+}
+
+// resolveArchivedSessions 在全量池（活库 + 影子库）里解析活库未命中的输入，
+// 全部唯一命中才成功（按 ID 去重）；任一输入仍无命中或歧义则报错，格式与
+// resolveActionTargets 相同。命中的目标即"已删除/删除中"，调用方按幂等
+// 成功处理，不再发删除 RPC。
+func resolveArchivedSessions(cands []queryCandidate, inputs []string) ([]queryCandidate, error) {
+	seen := map[string]bool{}
+	out := make([]queryCandidate, 0, len(inputs))
+	for _, in := range inputs {
+		hit, err := resolveQuerySession(cands, in)
+		if err != nil {
+			return nil, fmt.Errorf("参数 %q: %v", in, err)
+		}
+		if seen[hit.id] {
+			continue
+		}
+		seen[hit.id] = true
+		out = append(out, hit)
+	}
+	return out, nil
+}
+
 // renderActionResult 渲染 daemon 的 ResultMsg：逐条输出成功/失败行与汇总；
 // 任一条失败（或 result 自身带 Error）退出码为 1。titles 提供可选的
 // sessionId → 标题映射用于补充显示。
@@ -361,6 +452,7 @@ Flags:
 提示：
   删除会级联删除目标的全部子 session；删除为同步执行，批量删除耗时与数量
   成正比。tty 下默认列出目标并要求确认，非 tty（脚本/管道）直接执行。
+  幂等：活库查无但影子库有的目标视为已删除，按成功跳过（重复调用安全）。
   需要 daemon 运行中（octl --daemon）。
 
 示例：
