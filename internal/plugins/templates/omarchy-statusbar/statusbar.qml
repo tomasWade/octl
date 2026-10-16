@@ -2,6 +2,7 @@ import QtQuick
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "statusbar.js" as Statusbar
 
@@ -250,7 +251,7 @@ Panel {
               width: parent.width
               height: sessionRowText.implicitHeight + Style.space(6)
               radius: Style.space(4)
-              color: rowMouse.containsMouse ? Style.selectedFillFor(root.foreground, Color.accent) : "transparent"
+              color: rowMouse.containsMouse ? Style.selectedFillFor(root.foreground, Commons.Color.accent) : "transparent"
 
               MouseArea {
                 id: rowMouse
@@ -309,7 +310,7 @@ Panel {
           width: parent.width
           height: favoriteRowText.implicitHeight + Style.space(6)
           radius: Style.space(4)
-          color: favMouse.containsMouse ? Style.selectedFillFor(root.foreground, Color.accent) : "transparent"
+          color: favMouse.containsMouse ? Style.selectedFillFor(root.foreground, Commons.Color.accent) : "transparent"
 
           MouseArea {
             id: favMouse
