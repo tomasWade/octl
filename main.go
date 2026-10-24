@@ -179,7 +179,11 @@ func runInstall(args []string) int {
 	for _, line := range summary {
 		fmt.Println(line)
 	}
-	fmt.Println("restart opencode for the sidebar panel to take effect")
+	if plugins.SidebarDisabled() {
+		fmt.Println("restart opencode for hook events to flow (sidebar disabled: OCTL_NO_SIDEBAR)")
+	} else {
+		fmt.Println("restart opencode for the sidebar panel to take effect")
+	}
 	return 0
 }
 
@@ -234,6 +238,8 @@ func printInstallUsage(w io.Writer) {
 	fmt.Fprintf(w, "  octl plugins install --omarchy [--output=<dir>]   (same as above)\n")
 	fmt.Fprintf(w, "\nThe default output directory is ~/.config/opencode/plugins\n")
 	fmt.Fprintf(w, "(--omarchy: ~/.config/omarchy/plugins/octl.sessions).\n")
+	fmt.Fprintf(w, "\nSet OCTL_NO_SIDEBAR=1 to keep only octl-hook.js: the sidebar\n")
+	fmt.Fprintf(w, "plugin is neither generated nor auto-rewritten by the daemon.\n")
 	fmt.Fprintf(w, "Run `octl --help` for the full command overview.\n")
 }
 

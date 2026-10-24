@@ -297,6 +297,24 @@ It will:
 > }
 > ```
 
+#### Hook only, no sidebar (OCTL_NO_SIDEBAR=1)
+
+If you don't want the sidebar panel in opencode, set the environment variable `OCTL_NO_SIDEBAR=1` (accepts `1`/`true`/`yes`/`on`, case-insensitive):
+
+```ini
+# [Service] section of ~/.config/systemd/user/octl.service, before ExecStart
+Environment="OCTL_NO_SIDEBAR=1"
+```
+
+With the switch enabled:
+
+- The daemon no longer generates or rewrites `octl-sidebar.tsx` (both the startup alignment and the version-mismatch fallback skip it) — delete the file and restart the daemon, it stays gone; an existing stale sidebar on disk is likewise left untouched
+- `octl-hook.js` is still generated and updated normally (session event reporting depends on it; `octl query` and friends keep working)
+- `octl install` generates only the hook and skips the tui.json registration
+- The protocol version scope is unchanged: the constant embedded in the hook still matches what the daemon compares against, so subscriptions are never rejected
+
+Remove the variable and restart the daemon to restore the default behavior.
+
 ### Omarchy status bar integration
 
 On the omarchy desktop (Quickshell) you can pin live session status to the bar (bar-widget `octl.sessions`):

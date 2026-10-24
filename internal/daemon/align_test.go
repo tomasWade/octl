@@ -64,6 +64,41 @@ func TestAlignPlugins_SkipsMatching(t *testing.T) {
 	}
 }
 
+// TestAlignPlugins_NoSidebar 验证 OCTL_NO_SIDEBAR 开启时 daemon 的启动
+// 对齐只写 hook：磁盘 drift 的 sidebar 不被修复、缺失的 sidebar 不被创建
+// （用户删除的文件不再被写回），hook 仍对齐到当前渲染内容。
+func TestAlignPlugins_NoSidebar(t *testing.T) {
+	t.Setenv("OCTL_NO_SIDEBAR", "1")
+	dir := t.TempDir()
+	old := pluginsDirOverride
+	pluginsDirOverride = dir
+	defer func() { pluginsDirOverride = old }()
+
+	// 模拟用户手删 sidebar 后留下的旧 hook：hook 必须被修复为渲染内容。
+	if err := os.WriteFile(filepath.Join(dir, "octl-hook.js"), []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	alignPlugins()
+
+	var renderedHook string
+	for _, f := range plugins.RenderedFiles() {
+		if f.Name == "octl-hook.js" {
+			renderedHook = f.Content
+		}
+	}
+	got, err := os.ReadFile(filepath.Join(dir, "octl-hook.js"))
+	if err != nil {
+		t.Fatalf("read hook: %v", err)
+	}
+	if string(got) != renderedHook {
+		t.Error("hook not aligned under OCTL_NO_SIDEBAR (must keep flowing)")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "octl-sidebar.tsx")); !os.IsNotExist(err) {
+		t.Errorf("sidebar written back despite OCTL_NO_SIDEBAR=1 (err=%v)", err)
+	}
+}
+
 // TestAlignPlugins_OmarchyWidget_Conditional 验证 omarchy bar-widget 的
 // 条件对齐语义：manifest.json 已存在（用户经 install --omarchy 装过）才
 // 重写三件套；目录缺失/未装过时零足迹（不创建目录、不写文件）。

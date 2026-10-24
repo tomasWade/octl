@@ -31,6 +31,16 @@ func Install(outputDir string) ([]string, error) {
 		return nil, fmt.Errorf("install: %w", err)
 	}
 
+	// OCTL_NO_SIDEBAR 开启：Generate 已跳过 sidebar 文件，这里同步跳过
+	// tui.json 注册——指向不存在文件的 file:// 条目只会让 opencode 白
+	// 加载失败。tui.json 一律不碰（不创建、不追加）。
+	if SidebarDisabled() {
+		return []string{
+			fmt.Sprintf("generated %s in %s (%s skipped: OCTL_NO_SIDEBAR is set)", hookFileName, expanded, sidebarFileName),
+			"skipped tui.json registration (sidebar disabled)",
+		}, nil
+	}
+
 	entry := "file://" + filepath.Join(expanded, "octl-sidebar.tsx")
 	tuiJSON, err := TUIConfigPath()
 	if err != nil {

@@ -299,6 +299,24 @@ octl install
 > }
 > ```
 
+#### 只要 hook、不要 sidebar（OCTL_NO_SIDEBAR=1）
+
+不想在 opencode 里挂 sidebar 面板时，设置环境变量 `OCTL_NO_SIDEBAR=1`（取 `1`/`true`/`yes`/`on` 均可，大小写不敏感）：
+
+```ini
+# ~/.config/systemd/user/octl.service 的 [Service] 段，放在 ExecStart 之前
+Environment="OCTL_NO_SIDEBAR=1"
+```
+
+开关开启后：
+
+- daemon 不再生成/写回 `octl-sidebar.tsx`（启动对齐与版本对齐兜底都跳过它）——删掉该文件后重启 daemon 也不会回来；磁盘上已有的旧 sidebar 同样不被触碰
+- `octl-hook.js` 照常生成与更新（session 事件上报依赖它，`octl query` 等功能不受影响）
+- `octl install` 只生成 hook、不注册 tui.json 条目
+- 协议版本口径不变：hook 内嵌的版本常量与 daemon 比对值仍一致，不会造成订阅被拒
+
+关闭开关（删除该环境变量并重启 daemon）即恢复默认行为。
+
 ### Omarchy 状态栏集成
 
 omarchy 桌面（Quickshell）可把 session 状态常驻到状态栏（bar-widget `octl.sessions`）：

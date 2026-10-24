@@ -49,6 +49,60 @@ func TestInstall_NoTUIJSON_WritesTemplate(t *testing.T) {
 	}
 }
 
+// TestInstall_NoSidebarSkipsRegistration：OCTL_NO_SIDEBAR 开启时 Install
+// 只生成 hook、不注册 sidebar——tui.json 不存在时不创建；已有 tui.json
+// 一字节不动（含已注册条目也不清理，octl 无权改用户手写内容）。
+func TestInstall_NoSidebarSkipsRegistration(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("OCTL_NO_SIDEBAR", "1")
+
+	outDir := home + "/.config/opencode/plugins"
+	lines, err := Install(outDir)
+	if err != nil {
+		t.Fatalf("Install failed: %v", err)
+	}
+
+	// hook 照常生成，sidebar 不创建。
+	if _, err := os.Stat(filepath.Join(outDir, hookFileName)); err != nil {
+		t.Errorf("hook missing under OCTL_NO_SIDEBAR: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, sidebarFileName)); !os.IsNotExist(err) {
+		t.Errorf("sidebar created despite OCTL_NO_SIDEBAR=1 (err=%v)", err)
+	}
+
+	// tui.json 不被创建。
+	tuiJSON := home + "/.config/opencode/tui.json"
+	if _, err := os.Stat(tuiJSON); !os.IsNotExist(err) {
+		t.Errorf("tui.json created despite OCTL_NO_SIDEBAR=1 (err=%v)", err)
+	}
+
+	// 已有 tui.json 时一字节不动。
+	if err := os.MkdirAll(filepath.Dir(tuiJSON), 0755); err != nil {
+		t.Fatal(err)
+	}
+	original := "{\n  \"$schema\": \"https://opencode.ai/tui.json\",\n  \"plugin\": [\n    \"file:///tmp/other.tsx\"\n  ]\n}\n"
+	if err := os.WriteFile(tuiJSON, []byte(original), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Install(outDir); err != nil {
+		t.Fatalf("second Install failed: %v", err)
+	}
+	after, err := os.ReadFile(tuiJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != original {
+		t.Error("tui.json modified despite OCTL_NO_SIDEBAR=1")
+	}
+
+	// 摘要应说明跳过原因，避免用户误以为 sidebar 已装。
+	joined := strings.Join(lines, "\n")
+	if !strings.Contains(joined, "OCTL_NO_SIDEBAR") {
+		t.Errorf("summary missing OCTL_NO_SIDEBAR hint: %v", lines)
+	}
+}
+
 // TestInstall_AlreadyPresent_NoRewrite：已含精确条目时 tui.json 一字节不动。
 func TestInstall_AlreadyPresent_NoRewrite(t *testing.T) {
 	home := t.TempDir()

@@ -184,6 +184,10 @@ var omarchyDirOverride string
 // sidebar 被拒后弹出「重启」按钮，由用户点击原地重启加载新插件（opencode
 // 对 TUI 插件无热重载，1.18.30 实测）。失败只记日志不阻塞。
 //
+// OCTL_NO_SIDEBAR 开启时 Generate 内部跳过 sidebar 文件（缺失不创建、
+// 存在不覆盖），hook 照常对齐——「daemon 把用户删掉的 sidebar 写回来」
+// 即由该开关根除；协议 MD5 口径不变，hook 版本常量与 daemon 比对值恒一致。
+//
 // omarchy bar-widget（octl.sessions）为条件对齐：仅当其 manifest.json
 // 已存在（用户经 `octl install --omarchy` 装过）才重写三件套，让版本
 // 漂移经「重写 → omarchy file-watch 热重载 → 新 MD5 重连」自愈；未装过

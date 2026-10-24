@@ -161,6 +161,80 @@ func TestGenerateRewritesChangedFile(t *testing.T) {
 	}
 }
 
+// TestSidebarDisabledParsing 表驱动验证 OCTL_NO_SIDEBAR 的取值解析：
+// 1/true/yes/on（大小写不敏感、容忍空白）开启，其余（含未设置/0/bogus）关闭。
+func TestSidebarDisabledParsing(t *testing.T) {
+	tests := []struct {
+		name string
+		env  string
+		want bool
+	}{
+		{"empty", "", false},
+		{"one", "1", true},
+		{"true", "true", true},
+		{"TRUE", "TRUE", true},
+		{"Yes", "Yes", true},
+		{"on", "on", true},
+		{"spaces", "  1  ", true},
+		{"zero", "0", false},
+		{"false", "false", false},
+		{"bogus", "bogus", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("OCTL_NO_SIDEBAR", tt.env)
+			if got := SidebarDisabled(); got != tt.want {
+				t.Errorf("SidebarDisabled() with OCTL_NO_SIDEBAR=%q = %v, want %v", tt.env, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestGenerate_NoSidebarSkipsSidebar 验证开关开启时 Generate 只写 hook：
+// sidebar 缺失不创建（用户删除后不被写回）、磁盘旧 sidebar 也不被覆盖，
+// 且协议 MD5 口径不受开关影响（hook 内嵌常量仍等于 ProtocolMD5）。
+func TestGenerate_NoSidebarSkipsSidebar(t *testing.T) {
+	t.Setenv("OCTL_NO_SIDEBAR", "1")
+	outDir := t.TempDir()
+	// 预置用户手动留下的旧 sidebar：内容必须保持一字节不动。
+	stale := filepath.Join(outDir, sidebarFileName)
+	if err := os.WriteFile(stale, []byte("user kept this"), 0644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := Generate(outDir); err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+
+	hook, err := os.ReadFile(filepath.Join(outDir, hookFileName))
+	if err != nil {
+		t.Fatalf("hook missing despite sidebar-only skip: %v", err)
+	}
+	if !strings.Contains(string(hook), ProtocolMD5()) {
+		t.Error("hook no longer embeds ProtocolMD5; switch must not change the protocol scope")
+	}
+	got, err := os.ReadFile(stale)
+	if err != nil {
+		t.Fatalf("existing sidebar vanished: %v", err)
+	}
+	if string(got) != "user kept this" {
+		t.Errorf("existing sidebar was overwritten despite OCTL_NO_SIDEBAR=1")
+	}
+}
+
+// TestGenerate_NoSidebarAbsentNotCreated 验证开关开启且 sidebar 文件
+// 不存在时，Generate 不凭空创建它（daemon 重启不再把删除的文件写回）。
+func TestGenerate_NoSidebarAbsentNotCreated(t *testing.T) {
+	t.Setenv("OCTL_NO_SIDEBAR", "1")
+	outDir := t.TempDir()
+	if err := Generate(outDir); err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(outDir, sidebarFileName)); !os.IsNotExist(err) {
+		t.Errorf("sidebar created despite OCTL_NO_SIDEBAR=1 (err=%v)", err)
+	}
+}
+
 // TestRenderedOmarchyWidgetFiles 验证 omarchy bar-widget 三件套的渲染：
 // 文件名齐全，仅 statusbar.qml 注入协议版本（且无残留占位符），
 // manifest.json / statusbar.js 保持模板原文（不含占位符也不含版本值）。

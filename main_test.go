@@ -72,6 +72,18 @@ func TestMainUsage_PrintsFlagDefaults(t *testing.T) {
 	}
 }
 
+// TestPrintInstallUsage_MentionsNoSidebarSwitch 断言 install 帮助覆盖
+// OCTL_NO_SIDEBAR 开关（只生成 hook、不写回 sidebar），防止开关成为
+// 「代码存在但文档没写」的隐藏特性。
+func TestPrintInstallUsage_MentionsNoSidebarSwitch(t *testing.T) {
+	var b bytes.Buffer
+	printInstallUsage(&b)
+	out := b.String()
+	if !strings.Contains(out, "OCTL_NO_SIDEBAR=1") {
+		t.Errorf("install usage missing OCTL_NO_SIDEBAR switch:\n%s", out)
+	}
+}
+
 // TestRunPluginsCmd_OldUsageExits2 验证旧 "octl plugins --output" 用法打
 // 新用法并返回退出码 2（runPlugins 已删除，plugins 仅保留 install 形态）。
 func TestRunPluginsCmd_OldUsageExits2(t *testing.T) {

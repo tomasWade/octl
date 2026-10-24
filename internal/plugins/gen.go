@@ -25,6 +25,29 @@ var omarchyFS embed.FS
 // placeholder 是模板内嵌的协议版本占位符文本。
 const placeholder = "{{OCTL_MD5}}"
 
+// hookFileName / sidebarFileName 是两个 opencode 插件的输出文件名；
+// sidebarFileName 同时是 OCTL_NO_SIDEBAR 开关的跳过判定对象。
+const (
+	hookFileName    = "octl-hook.js"
+	sidebarFileName = "octl-sidebar.tsx"
+)
+
+// SidebarDisabled 报告用户是否要求不落盘 sidebar 插件：环境变量
+// OCTL_NO_SIDEBAR 取 1/true/yes/on（大小写不敏感、容忍空白）即视为开启。
+// 面向「只要 hook、不要 sidebar」的部署——daemon 的启动对齐/版本对齐
+// 兜底与 octl install 均尊重该开关，用户删除的 octl-sidebar.tsx 不会再
+// 被自动写回；hook 照常生成与更新（session 事件上报依赖它）。
+// 协议 MD5 口径不受开关影响：computeProtocolMD5 仍吃两个内嵌模板，hook
+// 文件内嵌的版本常量与 daemon 侧 ProtocolMD5 永远一致，不会引入
+// 「永远版本不符 → 订阅被拒」的坑。
+func SidebarDisabled() bool {
+	switch strings.ToLower(strings.TrimSpace(os.Getenv("OCTL_NO_SIDEBAR"))) {
+	case "1", "true", "yes", "on":
+		return true
+	}
+	return false
+}
+
 // filterLines 剔除模板内容中含有 placeholder 的整行，返回剩余内容。
 func filterLines(content string) string {
 	lines := strings.Split(content, "\n")
@@ -69,8 +92,8 @@ type renderedFile struct {
 func RenderedFiles() []renderedFile {
 	md5Value := ProtocolMD5()
 	return []renderedFile{
-		{Name: "octl-hook.js", Content: strings.ReplaceAll(hookTemplate, placeholder, md5Value)},
-		{Name: "octl-sidebar.tsx", Content: strings.ReplaceAll(sidebarTemplate, placeholder, md5Value)},
+		{Name: hookFileName, Content: strings.ReplaceAll(hookTemplate, placeholder, md5Value)},
+		{Name: sidebarFileName, Content: strings.ReplaceAll(sidebarTemplate, placeholder, md5Value)},
 	}
 }
 
@@ -111,6 +134,9 @@ func writeIfChanged(path, content string) error {
 
 // Generate 将内嵌模板写入 outputDir，并把模板中的版本占位符替换为
 // ProtocolMD5()；内容一致时跳过写盘（md5 比对，避免无谓 mtime bump）。
+// OCTL_NO_SIDEBAR 开启时跳过 sidebar：缺失不创建、存在也不覆盖（用户
+// 明确不要 sidebar，写回即违背意图）；hook 不受影响。协议 MD5 仍按双
+// 模板计算，见 SidebarDisabled。
 // outputDir 支持 ~ 前缀（shell 不会展开参数中的 ~，这里统一收口）。
 func Generate(outputDir string) error {
 	outputDir, err := paths.ExpandHome(outputDir)
@@ -122,6 +148,9 @@ func Generate(outputDir string) error {
 	}
 
 	for _, f := range RenderedFiles() {
+		if f.Name == sidebarFileName && SidebarDisabled() {
+			continue
+		}
 		path := filepath.Join(outputDir, f.Name)
 		if err := writeIfChanged(path, f.Content); err != nil {
 			return fmt.Errorf("generate plugin: %w", err)
