@@ -1,4 +1,3 @@
-// Package db provides tests for the database layer.
 package db
 
 import (
@@ -8,107 +7,64 @@ import (
 
 	_ "modernc.org/sqlite"
 
+	"github.com/tomasWade/octl/internal/dbtest"
 	"github.com/tomasWade/octl/internal/types"
 )
 
-// setupTestDB creates a temporary database with test schema and data.
-// It returns the DB instance and the temp dir (caller should clean up).
+// setupTestDB 创建 v2 schema（project/session_v2/session_message）的临时
+// 数据库并灌入固定测试数据，再以只读模式打开。
 func setupTestDB(t *testing.T) (*DB, string) {
+	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "test.db")
 
-	// First, create the database with write access to set up schema
 	writeDB, err := sql.Open("sqlite", dbPath)
 	if err != nil {
 		t.Fatalf("Failed to open DB for writing: %v", err)
 	}
-
-	// Create schema (matching the real database)
-	schema := `
-	CREATE TABLE IF NOT EXISTS session (
-		id TEXT PRIMARY KEY,
-		project_id TEXT,
-		parent_id TEXT,
-		slug TEXT,
-		directory TEXT,
-		title TEXT,
-		version TEXT,
-		agent TEXT,
-		model TEXT,
-		cost REAL DEFAULT 0,
-		tokens_input INTEGER DEFAULT 0,
-		tokens_output INTEGER DEFAULT 0,
-		tokens_reasoning INTEGER DEFAULT 0,
-		tokens_cache_read INTEGER DEFAULT 0,
-		tokens_cache_write INTEGER DEFAULT 0,
-		time_created INTEGER,
-		time_updated INTEGER,
-		time_compacting INTEGER DEFAULT 0,
-		time_archived INTEGER,
-		path TEXT,
-		workspace_id TEXT,
-		summary_additions INTEGER DEFAULT 0,
-		summary_deletions INTEGER DEFAULT 0,
-		summary_files INTEGER DEFAULT 0,
-		summary_diffs TEXT DEFAULT ''
-	);
-
-	CREATE TABLE IF NOT EXISTS message (
-		id TEXT PRIMARY KEY,
-		session_id TEXT,
-		data TEXT,
-		time_created INTEGER,
-		FOREIGN KEY (session_id) REFERENCES session(id)
-	);
-
-	CREATE TABLE IF NOT EXISTS part (
-		id TEXT PRIMARY KEY,
-		message_id TEXT,
-		session_id TEXT,
-		data TEXT,
-		time_created INTEGER,
-		FOREIGN KEY (message_id) REFERENCES message(id),
-		FOREIGN KEY (session_id) REFERENCES session(id)
-	);
-	`
-	if _, err := writeDB.Exec(schema); err != nil {
+	if _, err := writeDB.Exec(dbtest.Schema); err != nil {
 		writeDB.Close()
 		t.Fatalf("Failed to create schema: %v", err)
 	}
 
-	// Insert test data - model is stored as JSON
-	testData := `
-	INSERT INTO session (id, project_id, slug, directory, title, version, agent, model, cost, tokens_input, tokens_output, time_created, time_updated, time_archived)
-	VALUES
-		('session-1', 'proj-1', 'test-session-1', '/test/dir1', 'Test Session 1', 'v1', 'coder', '{"id": "gpt-4", "providerID": "openai"}', 1.50, 1000, 500, 1700000000000, 1700000100000, NULL),
-		('session-2', 'proj-1', 'test-session-2', '/test/dir2', 'Test Session 2', 'v1', 'reviewer', '{"id": "gpt-4", "providerID": "openai"}', 2.00, 1500, 750, 1700000200000, 1700000300000, NULL),
-		('session-3', 'proj-2', 'test-session-3', '/test/dir3', 'Test Session 3', 'v1', 'coder', '{"id": "claude-3", "providerID": "anthropic"}', 0.50, 500, 250, 1700000300000, 1700000400000, NULL);
+	// 固定测试数据：三个 session 分布两个 project；session-1 一问一答
+	//（assistant 带 model 信息），session-2 只有 user 消息，session-3 空。
+	dbtest.InsertSession(t, writeDB, dbtest.SessionSpec{
+		ID: "session-1", ProjectID: "proj-1", Directory: "/test/dir1", Title: "Test Session 1",
+		Cost: 1.50, TokensIn: 1000, TokensOut: 500,
+		TimeCreated: 1700000000000, TimeUpdated: 1700000100000,
+	})
+	dbtest.InsertSession(t, writeDB, dbtest.SessionSpec{
+		ID: "session-2", ProjectID: "proj-1", Directory: "/test/dir2", Title: "Test Session 2",
+		Cost: 2.00, TokensIn: 1500, TokensOut: 750,
+		TimeCreated: 1700000200000, TimeUpdated: 1700000300000,
+	})
+	dbtest.InsertSession(t, writeDB, dbtest.SessionSpec{
+		ID: "session-3", ProjectID: "proj-2", Directory: "/test/dir3", Title: "Test Session 3",
+		Cost: 0.50, TokensIn: 500, TokensOut: 250,
+		TimeCreated: 1700000300000, TimeUpdated: 1700000400000,
+	})
 
-	INSERT INTO message (id, session_id, data, time_created)
-	VALUES
-		('msg-1', 'session-1', '{"role": "user"}', 1700000001000),
-		('msg-2', 'session-1', '{"role": "assistant"}', 1700000002000),
-		('msg-3', 'session-2', '{"role": "user"}', 1700000201000);
-
-	INSERT INTO part (id, message_id, session_id, data, time_created)
-	VALUES
-		('part-1', 'msg-1', 'session-1', '{"type": "text", "text": "Hello, write some code"}', 1700000001000),
-		('part-2', 'msg-2', 'session-1', '{"type": "text", "text": "Here is the code you requested"}', 1700000002000),
-		('part-3', 'msg-3', 'session-2', '{"type": "text", "text": "Review this code please"}', 1700000201000);
-	`
-	if _, err := writeDB.Exec(testData); err != nil {
-		writeDB.Close()
-		t.Fatalf("Failed to insert test data: %v", err)
-	}
+	dbtest.InsertMessage(t, writeDB, dbtest.MsgSpec{
+		ID: "msg-1", SessionID: "session-1", Type: "user", Seq: 1,
+		Texts: []string{"Hello, write some code"}, CreatedMs: 1700000001000,
+	})
+	dbtest.InsertMessage(t, writeDB, dbtest.MsgSpec{
+		ID: "msg-2", SessionID: "session-1", Type: "assistant", Seq: 2,
+		Texts: []string{"Here is the code you requested"}, CreatedMs: 1700000002000,
+		CompletedMs: 1700000002500, Agent: "coder", ModelID: "gpt-4", ProviderID: "openai",
+	})
+	dbtest.InsertMessage(t, writeDB, dbtest.MsgSpec{
+		ID: "msg-3", SessionID: "session-2", Type: "user", Seq: 1,
+		Texts: []string{"Review this code please"}, CreatedMs: 1700000201000,
+	})
 
 	writeDB.Close()
 
-	// Now open with read-only mode (as the real code does)
 	d, err := New(dbPath)
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
-
 	return d, dir
 }
 
@@ -247,6 +203,9 @@ func TestGetSessionStats(t *testing.T) {
 	}
 }
 
+// TestGetModelUsage：v2 的模型归属来自每条线最后一条 assistant 消息的
+// model 字段（session_v2.model 实际为空）。session-1 的末条 assistant
+// 是 gpt-4/openai；session-2/session-3 没有 assistant 消息 → unknown。
 func TestGetModelUsage(t *testing.T) {
 	d, _ := setupTestDB(t)
 	defer d.Close()
@@ -256,26 +215,33 @@ func TestGetModelUsage(t *testing.T) {
 		t.Fatalf("GetModelUsage() error = %v", err)
 	}
 
-	// Should have 2 unique models (gpt-4 and claude-3)
 	if len(usages) != 2 {
-		t.Errorf("Expected 2 model usages, got %d", len(usages))
+		t.Fatalf("Expected 2 model usages (gpt-4 + unknown), got %d", len(usages))
 	}
 
-	// Check gpt-4 usage
 	var gpt4Usage *types.ModelUsage
+	var unknownUsage *types.ModelUsage
 	for i := range usages {
-		if usages[i].ModelID == "gpt-4" {
+		switch usages[i].ModelID {
+		case "gpt-4":
 			gpt4Usage = &usages[i]
-			break
+		case "unknown":
+			unknownUsage = &usages[i]
 		}
 	}
 	if gpt4Usage == nil {
-		t.Error("Expected to find gpt-4 usage")
-	} else {
-		// gpt-4 has session-1 (1500 tokens) + session-2 (2250 tokens) = 3750
-		if gpt4Usage.TokenCount != 3750 {
-			t.Errorf("Expected gpt-4 TokenCount 3750, got %d", gpt4Usage.TokenCount)
-		}
+		t.Fatal("Expected to find gpt-4 usage")
+	}
+	// gpt-4 只有 session-1（1000 + 500）
+	if gpt4Usage.TokenCount != 1500 {
+		t.Errorf("Expected gpt-4 TokenCount 1500, got %d", gpt4Usage.TokenCount)
+	}
+	if unknownUsage == nil {
+		t.Fatal("Expected to find unknown usage (sessions without assistant messages)")
+	}
+	// unknown = session-2 (1500+750) + session-3 (500+250)
+	if unknownUsage.TokenCount != 3000 {
+		t.Errorf("Expected unknown TokenCount 3000, got %d", unknownUsage.TokenCount)
 	}
 }
 
@@ -296,51 +262,7 @@ func TestListSessions_Empty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to open DB: %v", err)
 	}
-	// Create full schema
-	schema := `
-	CREATE TABLE IF NOT EXISTS session (
-		id TEXT PRIMARY KEY,
-		project_id TEXT,
-		parent_id TEXT,
-		slug TEXT,
-		directory TEXT,
-		title TEXT,
-		version TEXT,
-		agent TEXT,
-		model TEXT,
-		cost REAL DEFAULT 0,
-		tokens_input INTEGER DEFAULT 0,
-		tokens_output INTEGER DEFAULT 0,
-		tokens_reasoning INTEGER DEFAULT 0,
-		tokens_cache_read INTEGER DEFAULT 0,
-		tokens_cache_write INTEGER DEFAULT 0,
-		time_created INTEGER,
-		time_updated INTEGER,
-		time_compacting INTEGER DEFAULT 0,
-		time_archived INTEGER,
-		path TEXT,
-		workspace_id TEXT,
-		summary_additions INTEGER DEFAULT 0,
-		summary_deletions INTEGER DEFAULT 0,
-		summary_files INTEGER DEFAULT 0,
-		summary_diffs TEXT DEFAULT ''
-	);
-	CREATE TABLE IF NOT EXISTS message (
-		id TEXT PRIMARY KEY,
-		session_id TEXT,
-		data TEXT,
-		time_created INTEGER
-	);
-	CREATE TABLE IF NOT EXISTS part (
-		id TEXT PRIMARY KEY,
-		message_id TEXT,
-		session_id TEXT,
-		data TEXT,
-		time_created INTEGER
-	);
-	`
-	_, err = writeDB.Exec(schema)
-	if err != nil {
+	if _, err := writeDB.Exec(dbtest.Schema); err != nil {
 		writeDB.Close()
 		t.Fatalf("Failed to create schema: %v", err)
 	}
@@ -371,37 +293,7 @@ func TestGetSessionStats_Empty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to open DB: %v", err)
 	}
-	schema := `
-	CREATE TABLE IF NOT EXISTS session (
-		id TEXT PRIMARY KEY,
-		project_id TEXT,
-		parent_id TEXT,
-		slug TEXT,
-		directory TEXT,
-		title TEXT,
-		version TEXT,
-		agent TEXT,
-		model TEXT,
-		cost REAL DEFAULT 0,
-		tokens_input INTEGER DEFAULT 0,
-		tokens_output INTEGER DEFAULT 0,
-		tokens_reasoning INTEGER DEFAULT 0,
-		tokens_cache_read INTEGER DEFAULT 0,
-		tokens_cache_write INTEGER DEFAULT 0,
-		time_created INTEGER,
-		time_updated INTEGER,
-		time_compacting INTEGER DEFAULT 0,
-		time_archived INTEGER,
-		path TEXT,
-		workspace_id TEXT,
-		summary_additions INTEGER DEFAULT 0,
-		summary_deletions INTEGER DEFAULT 0,
-		summary_files INTEGER DEFAULT 0,
-		summary_diffs TEXT DEFAULT ''
-	);
-	`
-	_, err = writeDB.Exec(schema)
-	if err != nil {
+	if _, err := writeDB.Exec(dbtest.Schema); err != nil {
 		writeDB.Close()
 		t.Fatalf("Failed to create schema: %v", err)
 	}
@@ -425,6 +317,9 @@ func TestGetSessionStats_Empty(t *testing.T) {
 		t.Errorf("Expected TotalCost 0, got %f", stats.TotalCost)
 	}
 }
+
+// TestGetSessionMessages：user/assistant 各展开为一条部件；v2 PartID 为
+// 合成 ID（消息ID#content下标）。
 func TestGetSessionMessages(t *testing.T) {
 	d, _ := setupTestDB(t)
 	defer d.Close()
@@ -439,27 +334,27 @@ func TestGetSessionMessages(t *testing.T) {
 	}
 
 	// Verify ordering by time_created ASC (oldest first)
-	if parts[0].PartID != "part-1" {
-		t.Errorf("Expected first part to be part-1 (time_created 1700000001000), got %s", parts[0].PartID)
+	if parts[0].PartID != "msg-1#0" {
+		t.Errorf("Expected first part to be msg-1#0 (time_created 1700000001000), got %s", parts[0].PartID)
 	}
-	if parts[1].PartID != "part-2" {
-		t.Errorf("Expected second part to be part-2 (time_created 1700000002000), got %s", parts[1].PartID)
+	if parts[1].PartID != "msg-2#0" {
+		t.Errorf("Expected second part to be msg-2#0 (time_created 1700000002000), got %s", parts[1].PartID)
 	}
 
-	// Verify role from message.data JSON extraction
+	// Verify role from message type
 	if parts[0].Role != "user" {
-		t.Errorf("Expected part-1 role 'user', got %q", parts[0].Role)
+		t.Errorf("Expected msg-1#0 role 'user', got %q", parts[0].Role)
 	}
 	if parts[1].Role != "assistant" {
-		t.Errorf("Expected part-2 role 'assistant', got %q", parts[1].Role)
+		t.Errorf("Expected msg-2#0 role 'assistant', got %q", parts[1].Role)
 	}
 
-	// Verify text from part.data JSON extraction
+	// Verify text extraction
 	if parts[0].Text != "Hello, write some code" {
-		t.Errorf("Expected part-1 text %q, got %q", "Hello, write some code", parts[0].Text)
+		t.Errorf("Expected msg-1 text %q, got %q", "Hello, write some code", parts[0].Text)
 	}
 	if parts[1].Text != "Here is the code you requested" {
-		t.Errorf("Expected part-2 text %q, got %q", "Here is the code you requested", parts[1].Text)
+		t.Errorf("Expected msg-2 text %q, got %q", "Here is the code you requested", parts[1].Text)
 	}
 
 	// Verify session ID is populated on every part
@@ -487,7 +382,7 @@ func TestGetSessionMessages_Empty(t *testing.T) {
 	d, _ := setupTestDB(t)
 	defer d.Close()
 
-	// session-3 has no messages or parts
+	// session-3 has no messages
 	parts, err := d.GetSessionMessages("session-3")
 	if err != nil {
 		t.Fatalf("GetSessionMessages() error = %v", err)
@@ -512,5 +407,59 @@ func TestGetSessionMessages_Ordering(t *testing.T) {
 			t.Errorf("Expected ascending order by time_created: parts[0].TimeCreated (%d) < parts[1].TimeCreated (%d)",
 				parts[0].TimeCreated, parts[1].TimeCreated)
 		}
+	}
+}
+
+// TestGetSessionMessages_IdleMarkerExcluded：idle 标记不是对话内容，
+// 不应出现在消息序列里。
+func TestGetSessionMessages_IdleMarkerExcluded(t *testing.T) {
+	d, dir := setupTestDB(t)
+	defer d.Close()
+
+	writeDB, err := sql.Open("sqlite", filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writeDB.Close()
+	dbtest.InsertMessage(t, writeDB, dbtest.MsgSpec{
+		ID: "msg-idle", SessionID: "session-1", Type: "idle", Seq: 3,
+		CreatedMs: 1700000003000, IdleOutcome: "succeeded",
+	})
+
+	parts, err := d.GetSessionMessages("session-1")
+	if err != nil {
+		t.Fatalf("GetSessionMessages() error = %v", err)
+	}
+	if len(parts) != 2 {
+		t.Fatalf("idle marker must be excluded; got %d parts", len(parts))
+	}
+}
+
+// TestGetSessionMessages_AssistantMultiContent：assistant 的 content 数组
+// 逐元素展开（reasoning + text 各成一条部件，顺序保持）。
+func TestGetSessionMessages_AssistantMultiContent(t *testing.T) {
+	d, dir := setupTestDB(t)
+	defer d.Close()
+
+	writeDB, err := sql.Open("sqlite", filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writeDB.Close()
+	dbtest.InsertMessage(t, writeDB, dbtest.MsgSpec{
+		ID: "msg-multi", SessionID: "session-2", Type: "assistant", Seq: 2,
+		Texts: []string{"final answer"}, Reasonings: []string{"thinking..."},
+		CreatedMs: 1700000202000, CompletedMs: 1700000202500,
+	})
+
+	parts, err := d.GetSessionMessages("session-2")
+	if err != nil {
+		t.Fatalf("GetSessionMessages() error = %v", err)
+	}
+	if len(parts) != 3 {
+		t.Fatalf("Expected 3 parts (user + reasoning + text), got %d", len(parts))
+	}
+	if parts[1].Text != "final answer" || parts[2].Text != "thinking..." {
+		t.Errorf("content order not preserved: %q then %q", parts[1].Text, parts[2].Text)
 	}
 }

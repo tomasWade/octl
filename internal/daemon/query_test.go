@@ -34,13 +34,10 @@ func startQueryDaemon(t *testing.T, sockPath string, seed func(wdb *sql.DB)) {
 func seedQuerySessions(wdb *sql.DB) {
 	stmts := []string{
 		`INSERT INTO project (id, worktree, name, time_created, time_updated) VALUES ('p1', '/tmp/proj-one', 'proj-one', 900, 900)`,
-		`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('s1', 'p1', 'a', '/tmp/proj-one', 'Fix daemon sync', '1.0', 1000, 2000)`,
-		`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('s2', 'p1', 'b', '/tmp/proj-one', 'Add query CLI', '1.0', 1000, 2500)`,
-		`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"user"}', 1000)`,
-		`INSERT INTO message (id, session_id, data, time_created) VALUES ('m2', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`,
-		`INSERT INTO part (id, message_id, session_id, data, time_created) VALUES ('p1', 'm1', 's1', '{"type":"text","text":"hello"}', 1100)`,
-		`INSERT INTO part (id, message_id, session_id, data, time_created) VALUES ('p2', 'm2', 's1', '{"type":"text","text":"hi"}', 1600)`,
-		`INSERT INTO part (id, message_id, session_id, data, time_created) VALUES ('p3', 'm2', 's1', '{"type":"text","text":"there"}', 1700)`,
+		`INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('s1', 'p1', 'a', '/tmp/proj-one', 'Fix daemon sync', '1.0', 1000, 2000)`,
+		`INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('s2', 'p1', 'b', '/tmp/proj-one', 'Add query CLI', '1.0', 1000, 2500)`,
+		`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'user', 1, 1000, 1000, '{"time":{"created":1000},"text":"hello"}')`,
+		`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m2', 's1', 'assistant', 2, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000},"content":[{"type":"text","text":"hi"},{"type":"text","text":"there"}]}')`,
 	}
 	for _, s := range stmts {
 		if _, err := wdb.Exec(s); err != nil {

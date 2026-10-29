@@ -50,11 +50,13 @@ type TreeNode struct {
 // 由 app 层转发给 daemon 执行。
 type ManageActionMsg struct {
 	Action     string
-	SessionID  string   // 用于 fork/send
+	SessionID  string   // 用于 fork/send / permissionReply
 	SessionIDs []string // 用于 delete/export
 	ProjectID  string   // 用于 delete 的 project 行清理
 	Directory  string   // 用于 create/fork/send
 	Message    string   // 用于 create/fork/send
+	// PermissionDecision 用于 permissionReply：once | always | reject。
+	PermissionDecision string
 }
 
 // ManageResultMsg 在 daemon 返回 action 结果时发送。
@@ -518,10 +520,13 @@ func (m DashboardModel) handleTreeNav(msg tea.KeyMsg) (DashboardModel, tea.Cmd) 
 		}
 		m.mode = modeConfirm
 		m.action = "delete"
-		m.pendingSessionIDs = collectSessionIDs(node)
+		// v2 的删除级联由 server 内置：session 节点只需自身 ID；project
+		// 节点收集其全部 session（各根线的子线随级联消失）。
 		if node.Type == NodeProject {
+			m.pendingSessionIDs = collectSessionIDs(node)
 			m.pendingProjectID = node.Project.ID
 		} else {
+			m.pendingSessionIDs = []string{node.Session.ID}
 			m.pendingProjectID = ""
 		}
 
@@ -540,6 +545,26 @@ func (m DashboardModel) handleTreeNav(msg tea.KeyMsg) (DashboardModel, tea.Cmd) 
 		return m, func() tea.Msg {
 			return MessageRequestMsg{SessionID: node.Session.ID}
 		}
+
+	case "a":
+		// 远程批权限：对 PERMISSION 态的 session 回复 once（v2 新能力）。
+		if sid, ok := cursorPermissionSession(m); ok {
+			return m, func() tea.Msg {
+				return ManageActionMsg{Action: "permissionReply", SessionID: sid, PermissionDecision: "once"}
+			}
+		}
+		m.feedback = "Move to a session waiting for permission (ASK)."
+		return m, nil
+
+	case "A":
+		// 远程拒绝权限：对 PERMISSION 态的 session 回复 reject。
+		if sid, ok := cursorPermissionSession(m); ok {
+			return m, func() tea.Msg {
+				return ManageActionMsg{Action: "permissionReply", SessionID: sid, PermissionDecision: "reject"}
+			}
+		}
+		m.feedback = "Move to a session waiting for permission (ASK)."
+		return m, nil
 
 	case "r":
 		if m.loaded {
@@ -1251,6 +1276,16 @@ func flattenTree(nodes []*TreeNode) []*TreeNode {
 	return result
 }
 
+// cursorPermissionSession 返回光标处 PERMISSION 态 session 的 ID；
+// 光标不在等待权限的 session 行上时返回 false。
+func cursorPermissionSession(m DashboardModel) (string, bool) {
+	node := m.visible[m.cursor]
+	if node.Type != NodeSession || node.Status != daemon.StatusPermission {
+		return "", false
+	}
+	return node.Session.ID, true
+}
+
 // collectSessionIDs 收集节点及其所有后代会话的 ID。
 // 对 project/session 节点均生效：先包含节点自身（如果是 session），再递归收集所有子 session。
 func collectSessionIDs(node *TreeNode) []string {
@@ -1470,18 +1505,6 @@ func formatRelativeTime(ms int64) string {
 		return fmt.Sprintf("%dd ago", int(d.Hours()/24))
 	default:
 		return t.Format("2006/01/02")
-	}
-}
-
-// formatTokens 将 token 数量格式化为人类可读的字符串（例如 "1.2K"、"3.5M"）。
-func formatTokens(n int64) string {
-	switch {
-	case n >= 1_000_000:
-		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
-	case n >= 1_000:
-		return fmt.Sprintf("%.1fK", float64(n)/1_000)
-	default:
-		return fmt.Sprintf("%d", n)
 	}
 }
 

@@ -51,24 +51,22 @@ type daemonResultMsg struct {
 
 // Model 是 octl TUI 的顶层 Bubble Tea 模型。
 type Model struct {
-	width                 int
-	height                int
-	contentWidth          int
-	contentHeight         int
-	activeView            ViewType
-	nav                   NavModel
-	statusBar             StatusBarModel
-	dashboard             views.DashboardModel
-	favorites             views.FavoritesModel
-	stats                 views.StatsModel
-	help                  views.HelpModel
-	socketPath            string
-	daemonClient          *daemon.SocketClient
-	daemonOnline          bool
-	daemonVersionMismatch bool // daemonVersionMismatch 在 daemon 返回协议版本不匹配响应时置位，header 显示升级提示。
-	reconnectAttempts     int  // 连续重连失败计数，驱动 reconnectDelay 退避曲线；连上即清零。
-	daemonMsgCh           chan interface{}
-	favoritesMap          map[string]bool // 本端收藏集合，跨视图、跨 ViewMsg 刷新保持
+	width             int
+	height            int
+	contentWidth      int
+	contentHeight     int
+	activeView        ViewType
+	nav               NavModel
+	statusBar         StatusBarModel
+	dashboard         views.DashboardModel
+	favorites         views.FavoritesModel
+	help              views.HelpModel
+	socketPath        string
+	daemonClient      *daemon.SocketClient
+	daemonOnline      bool
+	reconnectAttempts int // 连续重连失败计数，驱动 reconnectDelay 退避曲线；连上即清零。
+	daemonMsgCh       chan interface{}
+	favoritesMap      map[string]bool // 本端收藏集合，跨视图、跨 ViewMsg 刷新保持
 }
 
 // New 使用给定的刷新间隔和 daemon socket 路径创建一个新的 Model。
@@ -80,7 +78,6 @@ func New(refreshTime int, socketPath string) Model {
 		statusBar:    NewStatusBarModel(),
 		dashboard:    views.NewDashboardModel(refreshTime),
 		favorites:    views.NewFavoritesModel(),
-		stats:        views.NewStatsModel(),
 		help:         views.NewHelpModel(),
 		socketPath:   socketPath,
 		daemonMsgCh:  make(chan interface{}, 256),
@@ -93,7 +90,6 @@ func (m Model) Init() tea.Cmd {
 	log.Printf("[tui] Init called")
 	return tea.Batch(
 		m.dashboard.Init(),
-		m.stats.Init(),
 		m.help.Init(),
 		m.connectDaemon(),
 	)
@@ -248,8 +244,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		cmds = append(cmds, cmd)
 		m.favorites, cmd = m.favorites.Update(resizeMsg)
 		cmds = append(cmds, cmd)
-		m.stats, cmd = m.stats.Update(resizeMsg)
-		cmds = append(cmds, cmd)
 		m.help, cmd = m.help.Update(resizeMsg)
 		cmds = append(cmds, cmd)
 		return m, tea.Batch(cmds...)
@@ -275,8 +269,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(m.scheduleReconnect(), m.waitForDaemonMsg)
 
 	case daemonViewMsg:
-		// 将从 daemon 收到的完整视图数据转发给 dashboard 和 stats。
-		m.daemonVersionMismatch = false // 收到有效 view 说明版本已匹配，清除 mismatch 提示
+		// 将从 daemon 收到的完整视图数据转发给 dashboard 和 favorites。
 		log.Printf("[tui] received daemonViewMsg projects=%d favorites=%d stats=%+v", len(msg.view.Projects), len(msg.view.Favorites), msg.view.Stats)
 		m.statusBar.SessionCount = msg.view.Stats.TotalSessions
 		m.statusBar.ActiveSessions = msg.view.Stats.ActiveSessions
@@ -289,16 +282,15 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.favoritesMap[fav.SessionID] = true
 		}
 
-		var dashCmd, statsCmd, favCmd tea.Cmd
+		var dashCmd, favCmd tea.Cmd
 		m.dashboard, dashCmd = m.dashboard.Update(views.ViewLoadedMsg{View: msg.view})
 		// 重建树后同步当前收藏集合，确保 dashboard 渲染一致。
 		m.dashboard, _ = m.dashboard.Update(views.FavoritesChangedMsg{Favorites: m.favoritesMap})
 		m.favorites, favCmd = m.favorites.Update(views.ViewLoadedMsg{View: msg.view})
 		// 同步收藏集合到 favorites 视图。
 		m.favorites, _ = m.favorites.Update(views.FavoritesChangedMsg{Favorites: m.favoritesMap})
-		m.stats, statsCmd = m.stats.Update(views.ViewLoadedMsg{View: msg.view})
-		log.Printf("[tui] forwarding view to dashboard/stats/favorites, scheduling next wait")
-		return m, tea.Batch(dashCmd, favCmd, statsCmd, m.waitForDaemonMsg)
+		log.Printf("[tui] forwarding view to dashboard/favorites, scheduling next wait")
+		return m, tea.Batch(dashCmd, favCmd, m.waitForDaemonMsg)
 
 	case waitForNextDaemonMsg:
 		return m, m.waitForDaemonMsg
@@ -401,9 +393,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return m, tea.Batch(dashCmd, m.waitForDaemonMsg)
 
 	case daemon.ResponseMsg:
-		if !msg.Ok && strings.Contains(msg.Error, "version mismatch") {
-			m.daemonVersionMismatch = true
-		}
 		var dashCmd tea.Cmd
 		m.dashboard, dashCmd = m.dashboard.Update(msg)
 		return m, tea.Batch(dashCmd, m.waitForDaemonMsg)
@@ -427,9 +416,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.activeView = FavoritesView
 			switchedView = true
 		case key.Matches(msg, Keys.Three):
-			m.activeView = StatsView
-			switchedView = true
-		case key.Matches(msg, Keys.Four):
 			m.activeView = HelpView
 			switchedView = true
 		}
@@ -446,8 +432,6 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.dashboard, cmd = m.dashboard.Update(msg)
 		case FavoritesView:
 			m.favorites, cmd = m.favorites.Update(msg)
-		case StatsView:
-			m.stats, cmd = m.stats.Update(msg)
 		case HelpView:
 			m.help, cmd = m.help.Update(msg)
 		}
@@ -477,9 +461,7 @@ var (
 // renderHeader 渲染顶部标题栏：左侧空、中间标题、右侧 online/offline 状态。
 func (m Model) renderHeader() string {
 	var status string
-	if m.daemonVersionMismatch {
-		status = offlineStyle.Render(daemon.VersionMismatchError)
-	} else if m.daemonOnline {
+	if m.daemonOnline {
 		status = onlineStyle.Render("🟢 ONLINE")
 	} else {
 		status = offlineStyle.Render("🔴 OFFLINE")
@@ -532,8 +514,6 @@ func (m Model) View() string {
 		content = m.dashboard.View()
 	case FavoritesView:
 		content = m.favorites.View()
-	case StatsView:
-		content = m.stats.View()
 	case HelpView:
 		content = m.help.View()
 	}

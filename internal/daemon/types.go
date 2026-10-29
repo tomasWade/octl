@@ -35,16 +35,6 @@ const (
 	SourceDB StateSource = "DB"
 )
 
-// ProcessInfo captures the OS / tmux context of an opencode process that is
-// driving a session. It is populated from live events and cleared when the
-// process disconnects from the daemon.
-type ProcessInfo struct {
-	PID         int64  `json:"pid"`
-	TMUXPane    string `json:"tmuxPane"`
-	TMUXSession string `json:"tmuxSession"`
-	LastSeenAt  int64  `json:"lastSeenAt"`
-}
-
 // SessionState represents the runtime state of a single session tracked by the daemon.
 type SessionState struct {
 	SessionID   string        `json:"sessionId"`
@@ -54,15 +44,17 @@ type SessionState struct {
 	LastSyncAt  time.Time     `json:"lastSyncAt"`
 	Title       string        `json:"title"`
 	ProjectID   string        `json:"projectId"`
-	ProcessInfo *ProcessInfo  `json:"processInfo,omitempty"`
 	ErrorMsg    string        `json:"errorMsg,omitempty"`
-	PermType    string        `json:"permType,omitempty"`  // "bash" | "file_write" | ...
-	PermTitle   string        `json:"permTitle,omitempty"` // e.g. "Run bash: npm test"
-	// question.asked 捕获的提问内容（opencode schema v1/question.ts Request.questions）。
+	PermType    string        `json:"permType,omitempty"`  // v2 permission.asked 的 action（shell/edit/...）
+	PermTitle   string        `json:"permTitle,omitempty"` // 资源摘要，如 "ls -la"
+	// PermRequestID 是 v2 权限请求锚点（per_…），远程批权限（permission
+	// reply action）按它定位请求。
+	PermRequestID string `json:"permRequestId,omitempty"`
+	// form.created（v2 的 question 工具）捕获的提问内容。
 	// 附加字段：旧订阅者按未知 JSON 字段忽略，无需处理；permission 路径恒为空。
-	QuestionID      string   `json:"questionId,omitempty"`      // que_… 请求锚点（未来编程应答用）
-	QuestionText    string   `json:"questionText,omitempty"`    // 问题文本；多问时 "Q1: …；Q2: …"
-	QuestionOptions []string `json:"questionOptions,omitempty"` // 选项 label；多问时 "Q1[label1/label2]"
+	QuestionID      string   `json:"questionId,omitempty"`      // frm_… 请求锚点
+	QuestionText    string   `json:"questionText,omitempty"`    // 问题文本（form.title + 字段标题）
+	QuestionOptions []string `json:"questionOptions,omitempty"` // 选项 label（select 字段）
 	Tombstone       bool     `json:"-"`                         // Internal: marked for deletion
 }
 
@@ -88,13 +80,6 @@ type SidebarProject struct {
 // Wire protocol messages for the Unix socket API.
 // ---------------------------------------------------------------------------
 
-// VersionMismatchError 是 daemon 拒绝版本不一致的订阅时返回给客户端的错误文案。
-// TUI（app.go）与 sidebar 插件都按此文案匹配「版本不一致」状态，修改时需同步更新。
-// 注意：opencode 对 TUI 插件没有热重载（1.18.30 实测，SIGUSR2/reload 均不重建
-// TUI 插件实例），重启实例是加载新插件的唯一途径；sidebar 收到本错误后停止
-// 重连并弹出「重启」按钮交由用户决策。
-const VersionMismatchError = `octl version mismatch — 插件已更新，请重启 opencode 实例加载（sidebar 可点击「重启」按钮）`
-
 // BaseMsg is used to peek at the message type before full decoding.
 type BaseMsg struct {
 	Type string `json:"type"`
@@ -104,10 +89,6 @@ type BaseMsg struct {
 type SubscribeMsg struct {
 	Type     string   `json:"type"`
 	Channels []string `json:"channels"`
-	// Version is the protocol MD5 carried by the client (provided by internal/plugins.ProtocolMD5()).
-	// The daemon compares it to decide whether to accept the subscription, eliminating version drift
-	// between plugins and the daemon.
-	Version string `json:"version,omitempty"`
 }
 
 // SubscribedMsg confirms a subscription.
@@ -261,17 +242,16 @@ type ArchiveSessionRef struct {
 // ActionMsg is sent by a TUI client to request a management operation.
 type ActionMsg struct {
 	Type       string   `json:"type"`   // "action"
-	Action     string   `json:"action"` // "delete" | "export" | "create" | "fork" | "send"
+	Action     string   `json:"action"` // "delete" | "export" | "create" | "fork" | "send" | "favorite" | "unfavorite" | "purge" | "permissionReply"
 	SessionID  string   `json:"sessionId,omitempty"`
 	SessionIDs []string `json:"sessionIds,omitempty"`
 	ProjectID  string   `json:"projectId,omitempty"`
 	Directory  string   `json:"directory,omitempty"`
 	Message    string   `json:"message,omitempty"`
-	// Cascade 仅对 delete 生效：true 时 daemon 把 SessionIDs 扩展为
-	// "自身 + 全部后代"再执行（服务端级联）。缺省 false 保持原语义——
-	// 只删请求的 ID，级联与否由调用方自行决定（TUI dashboard/sidebar 在
-	// 客户端收集全量后代；Favorites 视图只删选中条目；CLI delete 传 true）。
-	Cascade bool `json:"cascade,omitempty"`
+	// permissionReply 专用：请求锚点（per_…）与决定（once | always | reject）。
+	// RequestID 为空时按 sessionID 拉当前第一条 pending 请求。
+	PermissionRequestID string `json:"permissionRequestId,omitempty"`
+	PermissionDecision  string `json:"permissionDecision,omitempty"`
 }
 
 // ProgressMsg notifies subscribers that a long-running action has started.
@@ -394,9 +374,9 @@ type ViewSession struct {
 	HasChildren  bool          `json:"hasChildren"`
 	Depth        int           `json:"depth"`
 	IsFavorite   bool          `json:"isFavorite"` // 是否已收藏
-	PID          int64         `json:"pid"`        // 附着的 opencode 进程 pid，0 表示未知
-	TMUXPane     string        `json:"tmuxPane"`   // e.g. "%5"，空表示未附着 tmux
-	TMUXSession  string        `json:"tmuxSession"`
+	// PermSummary 是 PERMISSION 态的等待摘要（action + 资源/问题文本），
+	// 供 TUI 批权限时展示。
+	PermSummary string `json:"permSummary,omitempty"`
 }
 
 // ViewStats contains global aggregates for rendering.
@@ -405,4 +385,8 @@ type ViewStats struct {
 	ActiveSessions int     `json:"activeSessions"`
 	TotalCost      float64 `json:"totalCost"`
 	TotalTokens    int64   `json:"totalTokens"`
+	// ServerOnline 表示 daemon 是否连着 opencode v2 共享 server 的 SSE
+	// 事件流（false = server 不在跑，状态来自 DB 快照）。与 TUI↔daemon
+	// 的 socket 连接态是两回事。
+	ServerOnline bool `json:"serverOnline"`
 }

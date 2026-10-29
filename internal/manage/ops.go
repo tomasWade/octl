@@ -100,8 +100,10 @@ func setCmdDir(cmd *exec.Cmd, directory string) {
 
 // CreateSession 在指定目录中启动一个新的 opencode 会话，
 // 附带初始消息。该进程在后台启动。
+// v2 的 `opencode run` 无 --dir flag：location 取进程 cwd，一律经
+// setCmdDir 设置 cmd.Dir。
 func (m *Manager) CreateSession(directory string, message string) error {
-	cmd := exec.Command("opencode", "run", message, "--dir", directory)
+	cmd := exec.Command("opencode", "run", message)
 	setCmdDir(cmd, directory)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("create session: %w", err)
@@ -110,8 +112,9 @@ func (m *Manager) CreateSession(directory string, message string) error {
 }
 
 // ForkSession 分支一个现有会话，使用给定的初始消息创建一个新的子会话。
+// v2 中 fork 线不再挂 parent_id（走 fork_session_id），但 CLI 形态不变。
 func (m *Manager) ForkSession(sessionID string, directory string, message string) error {
-	cmd := exec.Command("opencode", "run", "--session", sessionID, "--fork", message, "--dir", directory)
+	cmd := exec.Command("opencode", "run", "--session", sessionID, "--fork", message)
 	setCmdDir(cmd, directory)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("fork session %s: %w", sessionID, err)
@@ -121,7 +124,7 @@ func (m *Manager) ForkSession(sessionID string, directory string, message string
 
 // SendMessage 向现有会话发送一条消息。
 func (m *Manager) SendMessage(sessionID string, directory string, message string) error {
-	cmd := exec.Command("opencode", "run", "-s", sessionID, message, "--dir", directory)
+	cmd := exec.Command("opencode", "run", "-s", sessionID, message)
 	setCmdDir(cmd, directory)
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("send message to session %s: %w", sessionID, err)

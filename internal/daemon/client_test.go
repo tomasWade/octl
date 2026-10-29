@@ -18,7 +18,7 @@ func TestSocketClient_SubscribeAndReceiveSnapshot(t *testing.T) {
 	sockPath := filepath.Join(tmpDir, "octl-sub.sock")
 
 	database := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('s1', 'global', 'test', '/tmp', 'Test', '1.0', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated) VALUES ('s1', 'global', 'test', '/tmp', 'Test', '1.0', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -73,24 +73,10 @@ func TestSocketClient_SubscribeAndReceiveSnapshot(t *testing.T) {
 		t.Fatal("timed out waiting for initial snapshot")
 	}
 
-	// Send an event as a plain event source (no subscribe).
-	conn, err := netDialUnix(t, sockPath)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.Close()
-
-	data, err := json.Marshal(rawEvent{
-		Type:       "session.status",
-		Properties: map[string]interface{}{"sessionID": "s1", "status": map[string]interface{}{"type": "busy"}},
+	// 直灌 v2 事件（SSE 等价路径）。
+	feedEvent(t, sm, "session.execution.started", map[string]interface{}{
+		"sessionID": "s1",
 	})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	data = append(data, '\n')
-	if _, err := conn.Write(data); err != nil {
-		t.Fatalf("write event: %v", err)
-	}
 
 	// The subscriber should receive an updated snapshot.
 	select {
@@ -111,10 +97,10 @@ func TestSocketClient_SubscribeAndReceiveSnapshot(t *testing.T) {
 	}
 }
 
-// TestSocketClient_EventSourceCompatibility verifies that a connection that
-// never sends subscribe is treated as an event source and does not receive
-// snapshots.
-func TestSocketClient_EventSourceCompatibility(t *testing.T) {
+// TestSocketClient_NonSubscriberRejected verifies that a connection that
+// sends a bare event without subscribing is rejected (v2: SSE is the only
+// event source; the socket accepts subscribers only).
+func TestSocketClient_NonSubscriberRejected(t *testing.T) {
 	tmpDir := t.TempDir()
 	sockPath := filepath.Join(tmpDir, "octl-source.sock")
 
@@ -139,9 +125,9 @@ func TestSocketClient_EventSourceCompatibility(t *testing.T) {
 	defer conn.Close()
 
 	// Send an event directly without subscribing.
-	data, err := json.Marshal(rawEvent{
-		Type:       "session.status",
-		Properties: map[string]interface{}{"sessionID": "src1", "status": map[string]interface{}{"type": "busy"}},
+	data, err := json.Marshal(map[string]interface{}{
+		"type": "session.execution.started",
+		"data": map[string]interface{}{"sessionID": "src1"},
 	})
 	if err != nil {
 		t.Fatalf("marshal: %v", err)
@@ -155,13 +141,10 @@ func TestSocketClient_EventSourceCompatibility(t *testing.T) {
 	time.Sleep(100 * time.Millisecond)
 
 	sm.mu.RLock()
-	state, ok := sm.stateMap["src1"]
+	_, ok := sm.stateMap["src1"]
 	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("src1 should exist in stateMap after event")
-	}
-	if state.Status != StatusBusy {
-		t.Errorf("expected BUSY, got %q", state.Status)
+	if ok {
+		t.Fatal("bare event connection must be rejected without creating state")
 	}
 }
 
@@ -177,10 +160,9 @@ func TestSocketClient_Reconnect(t *testing.T) {
 
 	// First daemon instance.
 	sm1 := NewStateManagerWithSocket(database, sockPath)
+	run1 := make(chan error, 1)
 	go func() {
-		if err := sm1.Run(); err != nil {
-			t.Logf("Run returned: %v", err)
-		}
+		run1 <- sm1.Run()
 	}()
 	waitForSocket(t, sockPath, time.Second)
 
@@ -195,7 +177,7 @@ func TestSocketClient_Reconnect(t *testing.T) {
 	// Wait for the channel to become ready and consume the first messages.
 	<-client.Msgs()
 	// Give the daemon a moment to register the subscriber before shutting down.
-	time.Sleep(500 * time.Millisecond)
+	time.Sleep(100 * time.Millisecond)
 
 	// Close the first daemon; the client's Msgs() channel should close.
 	sm1.Close()
@@ -209,6 +191,14 @@ func TestSocketClient_Reconnect(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatal("timed out waiting for Msgs() to close")
 		}
+	}
+
+	// 等 sm1 的 Run 完全退出（defer 里的 os.Remove 执行完毕）再起第二个
+	// daemon——否则 sm1 迟到的 socket 清理会删掉 sm2 刚建好的 socket 文件。
+	select {
+	case <-run1:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first daemon Run to exit")
 	}
 
 	// Start a second daemon on the same socket path.

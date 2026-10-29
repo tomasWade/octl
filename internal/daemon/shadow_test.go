@@ -14,6 +14,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/tomasWade/octl/internal/db"
+	"github.com/tomasWade/octl/internal/dbtest"
 	"github.com/tomasWade/octl/internal/manage"
 	"github.com/tomasWade/octl/internal/shadow"
 )
@@ -30,7 +31,7 @@ func setupShadowEnv(t *testing.T, seed func(wdb *sql.DB)) (*StateManager, *sql.D
 	if err != nil {
 		t.Fatalf("open write DB: %v", err)
 	}
-	if _, err := wdb.Exec(daemonTestSchema); err != nil {
+	if _, err := wdb.Exec(dbtest.Schema); err != nil {
 		wdb.Close()
 		t.Fatalf("schema: %v", err)
 	}
@@ -60,28 +61,34 @@ func setupShadowEnv(t *testing.T, seed func(wdb *sql.DB)) (*StateManager, *sql.D
 	return sm, wdb, sdb
 }
 
-// insertMessageFull 插入带 time_updated 的 message + 可选部件。
-// 部件自身 time_updated 默认从 updated 起步；要模拟"部件晚于消息行更新"
-// 时用 latePartMs（>0 则覆盖部件时间戳）。
+// insertMessageFull 插入一条带 time_updated 的 v2 内容消息：parts 折叠进
+// content 数组（user 平铺 $.text；tool 类元素保留原样——展开层过滤）。
+// latePartMs 参数保留签名兼容，v2 无独立部件水位，忽略。
 func insertMessageFull(wdb *sql.DB, id, sessionID, role string, created, updated int64, parts map[string]string) {
 	insertMessageFullLate(wdb, id, sessionID, role, created, updated, parts, 0)
 }
 
-func insertMessageFullLate(wdb *sql.DB, id, sessionID, role string, created, updated int64, parts map[string]string, latePartMs int64) {
-	wdb.Exec(`INSERT INTO message (id, session_id, data, time_created, time_updated)
-		VALUES (?, ?, ?, ?, ?)`, id, sessionID, `{"role":"`+role+`"}`, created, updated)
-	i := 0
-	for kind, text := range parts {
-		partUpdated := updated + int64(i)
-		if latePartMs > 0 {
-			partUpdated = latePartMs + int64(i)
+func insertMessageFullLate(wdb *sql.DB, id, sessionID, role string, created, updated int64, parts map[string]string, _ int64) {
+	var data []byte
+	if role == "user" {
+		text := parts["text"]
+		data, _ = json.Marshal(map[string]interface{}{
+			"time": map[string]interface{}{"created": created},
+			"text": text,
+		})
+	} else {
+		content := make([]map[string]string, 0, len(parts))
+		for kind, text := range parts {
+			content = append(content, map[string]string{"type": kind, "text": text})
 		}
-		wdb.Exec(`INSERT INTO part (id, message_id, session_id, data, time_created, time_updated)
-			VALUES (?, ?, ?, ?, ?, ?)`,
-			id+"-p"+string(rune('a'+i)), id, sessionID,
-			`{"type":"`+kind+`","text":`+mustJSONString(text)+`}`, created+int64(i), partUpdated)
-		i++
+		data, _ = json.Marshal(map[string]interface{}{
+			"time":    map[string]interface{}{"created": created, "completed": updated},
+			"content": content,
+		})
 	}
+	wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+		VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq),0)+1 FROM session_message WHERE session_id = ?), ?, ?, ?)`,
+		id, sessionID, role, sessionID, created, updated, string(data))
 }
 
 // TestShadowReconcile_BackfillAndIncremental 首轮对账即全量回填（水位 0）；
@@ -133,13 +140,12 @@ func TestShadowReconcile_BackfillAndIncremental(t *testing.T) {
 		t.Errorf("message watermark = %d, want >= 1400", wm)
 	}
 
-	// 增量：新消息 + 一个仅更新过的旧消息。
+	// 增量：新消息 + 一个仅更新过的旧消息 + 一条更高水位的新消息
+	//（v1 的"迟到部件"场景在 v2 结构上不存在——部件内嵌后随消息行更新，
+	// 部件水位与消息水位同源，此处验证两条路径都能捕获新行）。
 	insertMessageFull(wdb, "m3", "s1", "user", 6000, 6100, map[string]string{"text": "追加问题"})
-	wdb.Exec(`UPDATE message SET time_updated = 6200 WHERE id = 'm1'`)
-	// 迟到部件（review #2 的回归用例）：消息行 time_updated 停在低位
-	// （消息水位越过它 → 消息扫描路径不可见），但部件自身更新在高位——
-	// 部件水位路径必须把它捞回来。
-	insertMessageFullLate(wdb, "m4", "s1", "assistant", 1000, 1000, map[string]string{"text": "迟到部件正文"}, 6300)
+	wdb.Exec(`UPDATE session_message SET time_updated = 6200 WHERE id = 'm1'`)
+	insertMessageFull(wdb, "m4", "s1", "assistant", 6250, 6300, map[string]string{"text": "更新部件正文"})
 	if err := sm.shadowReconcile(); err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
@@ -149,16 +155,16 @@ func TestShadowReconcile_BackfillAndIncremental(t *testing.T) {
 	}
 	parts, _ = sdb.SessionMessages("s1")
 	if len(parts) != 5 {
-		t.Errorf("parts = %d, want 5（含迟到部件）", len(parts))
+		t.Errorf("parts = %d, want 5", len(parts))
 	}
 	found := false
 	for _, p := range parts {
-		if p.Text == "迟到部件正文" {
+		if p.Text == "更新部件正文" {
 			found = true
 		}
 	}
 	if !found {
-		t.Errorf("迟到部件未被部件水位路径捕获")
+		t.Errorf("新部件未被部件水位路径捕获")
 	}
 	if sdb.GetWatermark("message") < 6200 {
 		t.Errorf("watermark should advance to >= 6200, got %d", sdb.GetWatermark("message"))
@@ -206,7 +212,7 @@ func TestSyncFromDB_TombstoneMarksShadow(t *testing.T) {
 	}
 
 	// 外部删除：opencode DB 行消失。
-	wdb.Exec(`DELETE FROM session WHERE id = 's1'`)
+	wdb.Exec(`DELETE FROM session_v2 WHERE id = 's1'`)
 
 	// 第一周期：tombstone 标记；第二周期：确认并删除 + 标记影子库。
 	_ = sm.syncFromDB()
@@ -495,7 +501,7 @@ func TestSyncFromDB_PropagatesArchiveAndTitle(t *testing.T) {
 	}
 
 	// 归档 + 改标题，都不 bump time_updated（复刻 opencode setArchived/setTitle 行为）。
-	wdb.Exec(`UPDATE session SET time_archived = 5000, title = '归档后标题' WHERE id = 's1'`)
+	wdb.Exec(`UPDATE session_v2 SET time_archived = 5000, title = '归档后标题' WHERE id = 's1'`)
 
 	if err := sm.syncFromDB(); err != nil {
 		t.Fatal(err)

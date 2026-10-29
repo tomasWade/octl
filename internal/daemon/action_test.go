@@ -119,9 +119,9 @@ func TestActionOnce_Timeout(t *testing.T) {
 func TestResolveActionDirectory(t *testing.T) {
 	seed := func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, name, time_created, time_updated) VALUES ('p1', '/tmp/p1', 'p1', 1, 1)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
 			VALUES ('dir-1', 'p1', 'a', '/tmp/proj-one', 'Has Dir', '1.0', 1, 1)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, slug, directory, title, version, time_created, time_updated)
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, slug, directory, title, version, time_created, time_updated)
 			VALUES ('dir-2', 'p1', 'b', '', 'No Dir', '1.0', 1, 1)`)
 	}
 
@@ -160,125 +160,14 @@ func TestResolveActionDirectory(t *testing.T) {
 	}
 }
 
-// seedSessionTree 构造一棵删除级联测试用的 session 树：
-// tree-1 → (tree-1a → tree-1a1, tree-1b)，独立 root tree-2，
-// 互相成环的 loop-x/loop-y，自引用 self-1。
-func seedSessionTree(wdb *sql.DB) {
-	wdb.Exec(`INSERT INTO project (id, worktree, name, time_created, time_updated) VALUES ('p1', '/tmp/p1', 'p1', 1, 1)`)
-	insert := func(id, parent string) {
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated)
-			VALUES (?, 'p1', ?, ?, '/tmp/p1', ?, '1.0', 1, 1)`, id, parent, id, id)
-	}
-	insert("tree-1", "")
-	insert("tree-1a", "tree-1")
-	insert("tree-1a1", "tree-1a")
-	insert("tree-1b", "tree-1")
-	insert("tree-2", "")
-	insert("loop-x", "loop-y")
-	insert("loop-y", "loop-x")
-	insert("self-1", "self-1")
-}
-
-// TestExpandSessionTree 表驱动验证删除级联的子树展开：多级后代、多输入
-// 去重、环不死循环、自引用按叶子、DB 不存在的 ID 原样保留。
-func TestExpandSessionTree(t *testing.T) {
-	newSM := func(t *testing.T) *StateManager {
-		database := setupDBWithData(t, seedSessionTree)
-		t.Cleanup(func() { database.Close() })
-		return NewStateManager(database)
-	}
-
-	toSet := func(ids []string) map[string]bool {
-		set := make(map[string]bool, len(ids))
-		for _, id := range ids {
-			set[id] = true
-		}
-		return set
-	}
-
-	tests := []struct {
-		name string
-		in   []string
-		want map[string]bool
-	}{
-		{name: "root expands to full subtree", in: []string{"tree-1"}, want: map[string]bool{"tree-1": true, "tree-1a": true, "tree-1a1": true, "tree-1b": true}},
-		{name: "leaf has no descendants", in: []string{"tree-2"}, want: map[string]bool{"tree-2": true}},
-		{name: "overlapping inputs deduplicated", in: []string{"tree-1", "tree-1a"}, want: map[string]bool{"tree-1": true, "tree-1a": true, "tree-1a1": true, "tree-1b": true}},
-		{name: "parent cycle terminates", in: []string{"loop-x"}, want: map[string]bool{"loop-x": true, "loop-y": true}},
-		{name: "self reference treated as leaf", in: []string{"self-1"}, want: map[string]bool{"self-1": true}},
-		{name: "unknown id kept as-is", in: []string{"no-such"}, want: map[string]bool{"no-such": true}},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			sm := newSM(t)
-			got := toSet(sm.expandSessionTree(tt.in))
-			if len(got) != len(tt.want) {
-				t.Fatalf("expanded = %v, want %v", got, tt.want)
-			}
-			for id := range tt.want {
-				if !got[id] {
-					t.Errorf("expanded set missing %q: %v", id, got)
-				}
-			}
-		})
-	}
-}
-
-// TestExpandSessionTree_Empty 空输入直接返回，不查 DB。
-func TestExpandSessionTree_Empty(t *testing.T) {
-	sm := NewStateManager(nil)
-	if got := sm.expandSessionTree(nil); len(got) != 0 {
-		t.Errorf("expandSessionTree(nil) = %v, want empty", got)
-	}
-}
-
-// TestHandleAction_DeleteCascade 集成验证 Cascade=true 时 handleDeleteAction
-// 把展开后的全子树集合传给了 BatchDelete：无论单条删除成败，summary.Results
-// 的 ID 集合都应覆盖 root 及其全部后代（ID 使用 zz-tree- 前缀，不会命中真实
-// opencode 数据库中的 session）。
-func TestHandleAction_DeleteCascade(t *testing.T) {
-	seed := func(wdb *sql.DB) {
-		wdb.Exec(`INSERT INTO project (id, worktree, name, time_created, time_updated) VALUES ('p1', '/tmp/p1', 'p1', 1, 1)`)
-		insert := func(id, parent string) {
-			wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated)
-				VALUES (?, 'p1', ?, ?, '/tmp/p1', ?, '1.0', 1, 1)`, id, parent, id, id)
-		}
-		insert("zz-tree-1", "")
-		insert("zz-tree-1a", "zz-tree-1")
-		insert("zz-tree-1a1", "zz-tree-1a")
-		insert("zz-tree-1b", "zz-tree-1")
-	}
-	database := setupDBWithData(t, seed)
-	defer database.Close()
-
-	sm := NewStateManager(database)
-	sm.SetManager(manage.New(database))
-
-	sum := sm.handleDeleteAction(ActionMsg{Action: "delete", SessionIDs: []string{"zz-tree-1"}, Cascade: true})
-
-	got := map[string]bool{}
-	for _, r := range sum.Results {
-		got[r.SessionID] = true
-	}
-	want := map[string]bool{"zz-tree-1": true, "zz-tree-1a": true, "zz-tree-1a1": true, "zz-tree-1b": true}
-	if len(got) != len(want) {
-		t.Fatalf("deleted id set = %v (summary %+v), want %v", got, sum, want)
-	}
-	for id := range want {
-		if !got[id] {
-			t.Errorf("delete set missing %q: %v", id, got)
-		}
-	}
-}
-
-// TestHandleAction_DeleteNoCascadeByDefault 验证缺省（Cascade=false）时
-// 只删除请求的 ID 本身、不做子树展开——这是 TUI/sidebar/Favorites 等
-// 既有客户端的原始语义，必须保持不变。
+// TestHandleAction_DeleteIDsPassedAsIs 验证 v2 语义：请求 ID 原样下发
+// BatchDelete、不做客户端子树展开——级联由 opencode server 内置
+// （"Delete a session and its child sessions"，实测 3 层树一次删净）。
 func TestHandleAction_DeleteNoCascadeByDefault(t *testing.T) {
 	seed := func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, name, time_created, time_updated) VALUES ('p1', '/tmp/p1', 'p1', 1, 1)`)
 		insert := func(id, parent string) {
-			wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated)
+			wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version, time_created, time_updated)
 				VALUES (?, 'p1', ?, ?, '/tmp/p1', ?, '1.0', 1, 1)`, id, parent, id, id)
 		}
 		insert("zz-flat-1", "")

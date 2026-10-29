@@ -8,8 +8,6 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
-
-	"github.com/tomasWade/octl/internal/plugins"
 )
 
 // newIntegrationSMWithSeed is like newIntegrationSM but allows seeding the DB.
@@ -33,7 +31,7 @@ func TestIntegration_BroadcastView(t *testing.T) {
 	sm, sockPath, cleanup := newIntegrationSMWithSeed(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, name, time_created, time_updated) VALUES (?, ?, ?, ?, ?)`,
 			"proj1", "/tmp/proj1", "proj1", 1, 1)
-		wdb.Exec(`INSERT INTO session (id, project_id, slug, version, title, directory, agent, model, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, slug, version, title, directory, agent, model, time_created, time_updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			"view-session", "proj1", "view-session", "v1", "View Session", "/tmp/proj1", "test-agent", "test-model", 1, 1)
 	})
 	defer cleanup()
@@ -51,7 +49,6 @@ func TestIntegration_BroadcastView(t *testing.T) {
 	sub := SubscribeMsg{
 		Type:     "subscribe",
 		Channels: []string{"view"},
-		Version:  plugins.ProtocolMD5(),
 	}
 	subData, err := json.Marshal(sub)
 	if err != nil {
@@ -88,15 +85,9 @@ func TestIntegration_BroadcastView(t *testing.T) {
 		t.Fatalf("expected view, got %s", view1.Type)
 	}
 
-	// Send a session.status event from another connection.
-	evConn, err := net.DialTimeout("unix", sockPath, time.Second)
-	if err != nil {
-		t.Fatalf("dial event source: %v", err)
-	}
-	defer evConn.Close()
-	writeEvent(t, evConn, "session.status", map[string]interface{}{
+	// 直灌 v2 事件（SSE 等价路径）。
+	feedEvent(t, sm, "session.execution.started", map[string]interface{}{
 		"sessionID": "view-session",
-		"status":    map[string]interface{}{"type": "busy"},
 	})
 
 	// Wait for the broadcast view.

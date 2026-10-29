@@ -149,7 +149,7 @@ func newBuildViewSM(t *testing.T, seedSessions bool) (*StateManager, func()) {
 		}
 
 		for _, id := range []string{"A", "B", "C", "D"} {
-			wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+			wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 				time_created, time_updated, time_archived)
 				VALUES (?, 'global', '', ?, '/home/user', ?, '1.0',
 				1, 1000, 0)`, id, id, "Session "+id)
@@ -467,11 +467,11 @@ func TestBuildView_FavoriteActionThenBuildView(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('fav-int-1', 'global', '', 'fav-int-1', '/home/user', 'Fav Integration', '1.0',
 			1, 1000, 0)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('fav-int-2', 'global', '', 'fav-int-2', '/home/user', 'Not Fav', '1.0',
 			1, 1000, 0)`)
@@ -537,7 +537,7 @@ func TestBuildView_UnfavoriteActionThenBuildView(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('unfav-1', 'global', '', 'unfav-1', '/home/user', 'To Unfav', '1.0',
 			1, 1000, 0)`)
@@ -597,11 +597,11 @@ func TestBuildView_FavoriteAndUnfavoriteRoundTrip(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('round-1', 'global', '', 'round-1', '/home/user', 'Round Trip', '1.0',
 			1, 1000, 0)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('round-2', 'global', '', 'round-2', '/home/user', 'Round Trip 2', '1.0',
 			1, 1000, 0)`)
@@ -657,7 +657,7 @@ func TestBuildView_FavoritesPopulatedAfterFavoriteAction(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			agent, cost, tokens_input, tokens_output, time_created, time_updated, time_archived)
 			VALUES ('fav-full-1', 'global', '', 'fav-full-1', '/home/user', 'Full Test', '1.0',
 			'coder', 0.01, 10, 5, 1, 1000, 0)`)
@@ -725,7 +725,7 @@ func TestBuildView_FavoritesOnViewMsgAfterMultipleActions(t *testing.T) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
 		for _, id := range []string{"s1", "s2", "s3"} {
-			wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+			wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 				time_created, time_updated, time_archived)
 				VALUES (?, 'global', '', ?, '/home/user', ?, '1.0',
 				1, 1000, 0)`, id, id, "Sess "+id)

@@ -14,7 +14,7 @@ import (
 )
 
 // ============================================================================
-// ViewType enum tests (FR-008: DashboardView=0, FavoritesView=1, StatsView=2, HelpView=3, viewCount=4)
+// ViewType enum tests (DashboardView=0, FavoritesView=1, HelpView=2, viewCount=3)
 // ============================================================================
 
 func TestViewType_EnumValues(t *testing.T) {
@@ -24,14 +24,11 @@ func TestViewType_EnumValues(t *testing.T) {
 	if int(FavoritesView) != 1 {
 		t.Errorf("FavoritesView = %d, want 1 (must be second, index 1 for tab 2)", FavoritesView)
 	}
-	if int(StatsView) != 2 {
-		t.Errorf("StatsView = %d, want 2 (must be third, index 2 for tab 3)", StatsView)
+	if int(HelpView) != 2 {
+		t.Errorf("HelpView = %d, want 2 (must be third, index 2 for tab 3)", HelpView)
 	}
-	if int(HelpView) != 3 {
-		t.Errorf("HelpView = %d, want 3 (must be fourth, index 3 for tab 4)", HelpView)
-	}
-	if int(viewCount) != 4 {
-		t.Errorf("viewCount = %d, want 4 (four views: Dashboard, Favorites, Stats, Help)", viewCount)
+	if int(viewCount) != 3 {
+		t.Errorf("viewCount = %d, want 3 (three views: Dashboard, Favorites, Help)", viewCount)
 	}
 }
 
@@ -39,9 +36,9 @@ func TestViewType_EnumValues(t *testing.T) {
 // NavItems tests
 // ---------------------------------------------------------------------------
 
-func TestNavItems_HasFourEntries(t *testing.T) {
-	if len(NavItems) != 4 {
-		t.Errorf("len(NavItems) = %d, want 4", len(NavItems))
+func TestNavItems_HasThreeEntries(t *testing.T) {
+	if len(NavItems) != 3 {
+		t.Errorf("len(NavItems) = %d, want 3", len(NavItems))
 	}
 }
 
@@ -54,8 +51,7 @@ func TestNavItems_OrderAndViewTypes(t *testing.T) {
 	}{
 		{0, "📋", "Manage", DashboardView},
 		{1, "⭐", "Favorites", FavoritesView},
-		{2, "📊", "Stats", StatsView},
-		{3, "❓", "Help", HelpView},
+		{2, "❓", "Help", HelpView},
 	}
 	for _, tc := range tests {
 		t.Run(tc.wantLabel, func(t *testing.T) {
@@ -83,8 +79,8 @@ func TestNewNavModel_InitialState(t *testing.T) {
 	if m.Selected != 0 {
 		t.Errorf("Selected = %d, want 0", m.Selected)
 	}
-	if len(m.Items) != 4 {
-		t.Errorf("len(Items) = %d, want 4", len(m.Items))
+	if len(m.Items) != 3 {
+		t.Errorf("len(Items) = %d, want 3", len(m.Items))
 	}
 	// Items should point to NavItems.
 	if &m.Items[0] != &NavItems[0] {
@@ -146,7 +142,7 @@ func TestNavModel_View_NoExtraContentHeight(t *testing.T) {
 }
 
 // ============================================================================
-// KeyMap tests (digit key bindings: 1→Dashboard, 2→Favorites, 3→Stats)
+// KeyMap tests (digit key bindings: 1→Dashboard, 2→Favorites, 3→Help)
 // ============================================================================
 
 func TestKeys_One_BindsDigitOneForDashboard(t *testing.T) {
@@ -179,7 +175,7 @@ func TestKeys_Two_BindsDigitTwoForFavorites(t *testing.T) {
 	}
 }
 
-func TestKeys_Three_BindsDigitThreeForStats(t *testing.T) {
+func TestKeys_Three_BindsDigitThreeForHelp(t *testing.T) {
 	if len(Keys.Three.Keys()) != 1 {
 		t.Fatalf("Keys.Three.Keys() = %v, want [\"3\"]", Keys.Three.Keys())
 	}
@@ -189,8 +185,8 @@ func TestKeys_Three_BindsDigitThreeForStats(t *testing.T) {
 	if Keys.Three.Help().Key != "3" {
 		t.Errorf("Keys.Three.Help().Key = %q, want \"3\"", Keys.Three.Help().Key)
 	}
-	if Keys.Three.Help().Desc != "stats" {
-		t.Errorf("Keys.Three.Help().Desc = %q, want \"stats\"", Keys.Three.Help().Desc)
+	if Keys.Three.Help().Desc != "help" {
+		t.Errorf("Keys.Three.Help().Desc = %q, want \"help\"", Keys.Three.Help().Desc)
 	}
 }
 
@@ -312,31 +308,17 @@ func TestApp_KeyTwo_SwitchesToFavoritesView(t *testing.T) {
 	}
 }
 
-func TestApp_KeyThree_SwitchesToStatsView(t *testing.T) {
+func TestApp_KeyThree_SwitchesToHelpView(t *testing.T) {
 	m := newTestModel()
 	m.activeView = DashboardView
 
 	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("3")})
 
-	if updated.(Model).activeView != StatsView {
-		t.Errorf("activeView = %d, want StatsView (%d)", updated.(Model).activeView, StatsView)
-	}
-	if updated.(Model).nav.Selected != int(StatsView) {
-		t.Errorf("nav.Selected = %d, want 2", updated.(Model).nav.Selected)
-	}
-}
-
-func TestApp_KeyFour_SwitchesToHelpView(t *testing.T) {
-	m := newTestModel()
-	m.activeView = DashboardView
-
-	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("4")})
-
 	if updated.(Model).activeView != HelpView {
 		t.Errorf("activeView = %d, want HelpView (%d)", updated.(Model).activeView, HelpView)
 	}
 	if updated.(Model).nav.Selected != int(HelpView) {
-		t.Errorf("nav.Selected = %d, want 3", updated.(Model).nav.Selected)
+		t.Errorf("nav.Selected = %d, want 2", updated.(Model).nav.Selected)
 	}
 }
 
@@ -350,8 +332,7 @@ func TestApp_Tab_CyclesForward(t *testing.T) {
 		wantNavIdx int
 	}{
 		{"Dashboard→Favorites", DashboardView, FavoritesView, 1},
-		{"Favorites→Stats", FavoritesView, StatsView, 2},
-		{"Stats→Help", StatsView, HelpView, 3},
+		{"Favorites→Help", FavoritesView, HelpView, 2},
 		{"Help→Dashboard (wrap)", HelpView, DashboardView, 0},
 	}
 
@@ -381,10 +362,9 @@ func TestApp_ShiftTab_CyclesBackward(t *testing.T) {
 		wantView   ViewType
 		wantNavIdx int
 	}{
-		{"Dashboard→Help (wrap)", DashboardView, HelpView, 3},
+		{"Dashboard→Help (wrap)", DashboardView, HelpView, 2},
 		{"Favorites→Dashboard", FavoritesView, DashboardView, 0},
-		{"Stats→Favorites", StatsView, FavoritesView, 1},
-		{"Help→Stats", HelpView, StatsView, 2},
+		{"Help→Favorites", HelpView, FavoritesView, 1},
 	}
 
 	for _, tc := range tests {
@@ -405,33 +385,27 @@ func TestApp_ShiftTab_CyclesBackward(t *testing.T) {
 }
 
 func TestApp_TabCycling_ModuloMath(t *testing.T) {
-	vc := 4
+	vc := 3
 
 	if (0+1)%vc != 1 {
-		t.Error("Tab: (0+1)%4 should be 1")
+		t.Error("Tab: (0+1)%3 should be 1")
 	}
 	if (1+1)%vc != 2 {
-		t.Error("Tab: (1+1)%4 should be 2")
+		t.Error("Tab: (1+1)%3 should be 2")
 	}
-	if (2+1)%vc != 3 {
-		t.Error("Tab: (2+1)%4 should be 3")
-	}
-	if (3+1)%vc != 0 {
-		t.Error("Tab: (3+1)%4 should be 0 (wrap)")
+	if (2+1)%vc != 0 {
+		t.Error("Tab: (2+1)%3 should be 0 (wrap)")
 	}
 
-	if (0-1+vc)%vc != 3 {
-		t.Error("ShiftTab: (0-1+4)%4 should be 3 (wrap)")
+	if (0-1+vc)%vc != 2 {
+		t.Error("ShiftTab: (0-1+3)%3 should be 2 (wrap)")
 	}
 	if (1-1+vc)%vc != 0 { //nolint:staticcheck // 刻意的恒等算式：自注释 wrap 语义
 
-		t.Error("ShiftTab: (1-1+4)%4 should be 0")
+		t.Error("ShiftTab: (1-1+3)%3 should be 0")
 	}
 	if (2-1+vc)%vc != 1 {
-		t.Error("ShiftTab: (2-1+4)%4 should be 1")
-	}
-	if (3-1+vc)%vc != 2 {
-		t.Error("ShiftTab: (3-1+4)%4 should be 2")
+		t.Error("ShiftTab: (2-1+3)%3 should be 1")
 	}
 }
 
@@ -442,7 +416,6 @@ func TestApp_ViewSwitch_ReturnsNilCmd(t *testing.T) {
 		{Type: tea.KeyRunes, Runes: []rune("1")},
 		{Type: tea.KeyRunes, Runes: []rune("2")},
 		{Type: tea.KeyRunes, Runes: []rune("3")},
-		{Type: tea.KeyRunes, Runes: []rune("4")},
 		{Type: tea.KeyTab},
 		{Type: tea.KeyRunes, Runes: []rune("T")},
 	}
@@ -507,17 +480,6 @@ func TestModel_View_DashboardView_RendersDashboardContent(t *testing.T) {
 
 	if strings.Contains(out, "Favorites — coming in task 1.6") {
 		t.Errorf("View() for DashboardView should NOT contain favorites placeholder text.\nGot:\n%s", out)
-	}
-}
-
-func TestModel_View_StatsView_RendersStatsContent(t *testing.T) {
-	m := newTestModel()
-	m.activeView = StatsView
-
-	out := m.View()
-
-	if !strings.Contains(out, "Loading statistics...") {
-		t.Errorf("View() for StatsView should contain 'Loading statistics...'.\nGot:\n%s", out)
 	}
 }
 
@@ -608,7 +570,7 @@ func TestKeyMatches_One_DoesNotMatchDigitTwo(t *testing.T) {
 // ============================================================================
 
 func TestViewType_AllValuesDistinct(t *testing.T) {
-	vals := []ViewType{DashboardView, FavoritesView, StatsView}
+	vals := []ViewType{DashboardView, FavoritesView, HelpView}
 	seen := make(map[ViewType]bool)
 	for _, v := range vals {
 		if seen[v] {
@@ -633,7 +595,7 @@ func TestNavItems_CountMatchesViewCount(t *testing.T) {
 // ============================================================================
 
 func TestNavItems_ViewTypeValuesMatchEnumOrder(t *testing.T) {
-	expectedViewTypes := []ViewType{DashboardView, FavoritesView, StatsView, HelpView}
+	expectedViewTypes := []ViewType{DashboardView, FavoritesView, HelpView}
 	for i, item := range NavItems {
 		if item.ViewType != expectedViewTypes[i] {
 			t.Errorf("NavItems[%d].ViewType = %d, want %d",

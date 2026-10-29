@@ -165,11 +165,11 @@ func TestHandleDeleteAction_FailedResultsKeepFavorites(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('del-fav-1', 'global', '', 'del-fav-1', '/home/user', 'Fav Target 1', '1.0',
 			1, 2000, 0)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('del-fav-2', 'global', '', 'del-fav-2', '/home/user', 'Fav Target 2', '1.0',
 			1, 2000, 0)`)
@@ -277,7 +277,7 @@ func TestHandleDeleteAction_NoFavoritesPruningNoop(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('del-no-fav', 'global', '', 'del-no-fav', '/home/user', 'No Fav', '1.0',
 			1, 2000, 0)`)

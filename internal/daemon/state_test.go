@@ -1,344 +1,209 @@
-// state_test.go 覆盖 daemon 内存态持久化：save/restore 往返、孤儿 stuck
-// 丢弃、坏 JSON 容错、路径注入防污染真实 home。
+// state_test.go 覆盖 v3 状态持久化：仅收藏的落盘/恢复语义。
 package daemon
 
 import (
-	"database/sql"
 	"encoding/json"
-	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
-	"sync"
 	"testing"
 	"time"
 )
 
-// withStatePath 把 state.json 路径注入到临时目录执行 fn，结束后恢复。
-func withStatePath(t *testing.T, fn func(path string)) {
-	t.Helper()
-	path := filepath.Join(t.TempDir(), "octl-state.json")
-	orig := stateFilePath()
-	setStatePathForTest(path)
-	defer setStatePathForTest(orig)
-	fn(path)
-}
-
-// TestSaveRestoreState_RoundTrip 收藏顺序与 stuck 字段的往返完整性。
 func TestSaveRestoreState_RoundTrip(t *testing.T) {
-	withStatePath(t, func(path string) {
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
+	path := filepath.Join(t.TempDir(), "state.json")
+	setStatePathForTest(path)
+	t.Cleanup(func() { setStatePathForTest("") })
 
-		sm := NewStateManager(database)
-		sm.mu.Lock()
-		sm.favorites = []string{"ses_a", "ses_b", "ses_c"}
-		sm.favoritesSet = map[string]bool{"ses_a": true, "ses_b": true, "ses_c": true}
-		// 一条 PERMISSION（带权限详情）+ 一条 ERROR（带错误信息）。
-		sm.stateMap["ses_a"] = &SessionState{SessionID: "ses_a", Status: StatusPermission, PermType: "bash", PermTitle: "Run bash: npm test"}
-		sm.stateMap["ses_b"] = &SessionState{SessionID: "ses_b", Status: StatusError, ErrorMsg: "boom"}
-		sm.stateMap["ses_idle"] = &SessionState{SessionID: "ses_idle", Status: StatusIdle}
-		sm.mu.Unlock()
-		sm.saveState()
+	sm := &StateManager{
+		stateMap:     make(map[string]*SessionState),
+		favorites:    []string{"ses_a", "ses_b", "ses_c"},
+		favoritesSet: map[string]bool{"ses_a": true, "ses_b": true, "ses_c": true},
+	}
+	sm.saveState()
 
-		// 新 StateManager 模拟重启恢复。
-		sm2 := NewStateManager(database)
-		// 预置 stateMap（模拟 syncFromDB 已灌入 DB session）。
-		sm2.mu.Lock()
-		sm2.stateMap["ses_a"] = &SessionState{SessionID: "ses_a", Status: StatusIdle}
-		sm2.stateMap["ses_b"] = &SessionState{SessionID: "ses_b", Status: StatusIdle}
-		sm2.stateMap["ses_idle"] = &SessionState{SessionID: "ses_idle", Status: StatusIdle}
-		sm2.mu.Unlock()
-		sm2.restoreState()
+	// 落盘文件应为 v3 且只含收藏。
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read state: %v", err)
+	}
+	var probe map[string]interface{}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		t.Fatalf("parse state: %v", err)
+	}
+	if probe["version"].(float64) != 3 {
+		t.Errorf("version = %v, want 3", probe["version"])
+	}
+	if _, hasStuck := probe["stuck"]; hasStuck {
+		t.Error("v3 state must not contain stuck entries")
+	}
+	if _, hasProc := probe["processes"]; hasProc {
+		t.Error("v3 state must not contain process entries")
+	}
 
-		sm2.mu.Lock()
-		defer sm2.mu.Unlock()
-		if len(sm2.favorites) != 3 || sm2.favorites[0] != "ses_a" || sm2.favorites[2] != "ses_c" {
-			t.Errorf("favorites 恢复失败: %v", sm2.favorites)
-		}
-		if !sm2.favoritesSet["ses_b"] {
-			t.Errorf("favoritesSet 恢复失败")
-		}
-		if sm2.stateMap["ses_a"].Status != StatusPermission || sm2.stateMap["ses_a"].PermType != "bash" || sm2.stateMap["ses_a"].PermTitle != "Run bash: npm test" {
-			t.Errorf("stuck PERMISSION 恢复失败: %+v", sm2.stateMap["ses_a"])
-		}
-		if sm2.stateMap["ses_b"].Status != StatusError || sm2.stateMap["ses_b"].ErrorMsg != "boom" {
-			t.Errorf("stuck ERROR 恢复失败: %+v", sm2.stateMap["ses_b"])
-		}
-		if sm2.stateMap["ses_a"].Source != SourceEvent {
-			t.Errorf("恢复后 source 应为 EVENT: %+v", sm2.stateMap["ses_a"].Source)
-		}
-		// 非 stuck 的 session 不受影响。
-		if sm2.stateMap["ses_idle"].Status != StatusIdle {
-			t.Errorf("IDLE session 被误改: %+v", sm2.stateMap["ses_idle"])
-		}
-	})
+	// 恢复到新实例：收藏保序完整。
+	sm2 := &StateManager{
+		stateMap:     make(map[string]*SessionState),
+		favorites:    []string{},
+		favoritesSet: map[string]bool{},
+	}
+	sm2.restoreState()
+	if len(sm2.favorites) != 3 || sm2.favorites[0] != "ses_a" || sm2.favorites[2] != "ses_c" {
+		t.Errorf("restored favorites = %v, want [ses_a ses_b ses_c]", sm2.favorites)
+	}
 }
 
-// TestRestoreState_OrphanStuckDropped DB 已不存在的 stuck 条目丢弃；
-// 收藏孤儿保留（交给既有剪枝机制）。
-func TestRestoreState_OrphanStuckDropped(t *testing.T) {
-	withStatePath(t, func(path string) {
-		st := daemonState{
-			Version:   stateVersion,
-			Favorites: []string{"ses_gone_fav", "ses_alive"},
-			Stuck: []stuckRecord{
-				{SessionID: "ses_gone", Status: string(StatusPermission)},
-				{SessionID: "ses_alive", Status: string(StatusError), ErrorMsg: "x"},
-			},
-		}
-		b, _ := json.Marshal(&st)
-		if err := os.WriteFile(path, b, 0o644); err != nil {
-			t.Fatalf("write: %v", err)
-		}
+func TestRestoreState_DuplicatesIgnored(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	setStatePathForTest(path)
+	t.Cleanup(func() { setStatePathForTest("") })
 
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
-		sm := NewStateManager(database)
-		sm.mu.Lock()
-		sm.stateMap["ses_alive"] = &SessionState{SessionID: "ses_alive", Status: StatusIdle}
-		sm.mu.Unlock()
+	st := daemonState{Version: 3, SavedAt: 1, Favorites: []string{"ses_a", "ses_a", "", "ses_b"}}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-		sm.restoreState()
-		sm.mu.Lock()
-		defer sm.mu.Unlock()
-		if _, ok := sm.stateMap["ses_gone"]; ok {
-			t.Errorf("孤儿 stuck 不应被恢复")
-		}
-		if sm.stateMap["ses_alive"].Status != StatusError {
-			t.Errorf("存活的 stuck 未恢复: %+v", sm.stateMap["ses_alive"])
-		}
-		if !sm.favoritesSet["ses_gone_fav"] {
-			t.Errorf("收藏孤儿应保留（交给既有剪枝机制）")
-		}
-	})
+	sm := &StateManager{
+		stateMap:     make(map[string]*SessionState),
+		favorites:    []string{},
+		favoritesSet: map[string]bool{},
+	}
+	sm.restoreState()
+	if len(sm.favorites) != 2 {
+		t.Errorf("favorites = %v, want deduplicated [ses_a ses_b]", sm.favorites)
+	}
 }
 
-// TestRestoreState_BadInput 坏 JSON / version 不符 / 文件缺失 → 静默跳过。
 func TestRestoreState_BadInput(t *testing.T) {
-	withStatePath(t, func(path string) {
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
+	path := filepath.Join(t.TempDir(), "state.json")
+	setStatePathForTest(path)
+	t.Cleanup(func() { setStatePathForTest("") })
 
-		for name, content := range map[string]string{
-			"坏JSON":   `{"version": 1, "favorites": [`,
-			"版本不符":    `{"version": 99, "favorites": ["ses_x"]}`,
-			"非JSON文本": `not json at all`,
-		} {
-			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
-				t.Fatalf("write: %v", err)
-			}
-			sm := NewStateManager(database)
-			sm.restoreState() // 不应 panic
-			sm.mu.Lock()
-			if len(sm.favorites) != 0 {
-				t.Errorf("%s: 不应恢复任何收藏, got %v", name, sm.favorites)
-			}
-			sm.mu.Unlock()
-		}
-
-		// 文件缺失：静默跳过。
-		os.Remove(path)
-		sm := NewStateManager(database)
-		sm.restoreState()
-	})
+	if err := os.WriteFile(path, []byte("{not json"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sm := &StateManager{favorites: []string{}, favoritesSet: map[string]bool{}}
+	sm.restoreState() // 不 panic、收藏为空即通过
+	if len(sm.favorites) != 0 {
+		t.Errorf("favorites = %v, want empty after bad input", sm.favorites)
+	}
 }
 
-// TestSaveState_NoTmpResidue 原子写不残留 .tmp。
 func TestSaveState_NoTmpResidue(t *testing.T) {
-	withStatePath(t, func(path string) {
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
-		sm := NewStateManager(database)
-		sm.saveState()
-		if _, err := os.Stat(path); err != nil {
-			t.Fatalf("state 文件未生成: %v", err)
-		}
-		if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
-			t.Errorf("tmp 残留: %v", err)
-		}
-		// 空 state 的 JSON 也应是合法结构，且列表字段不发 null
-		//（消费方 len() 不设防，与 wire 契约同规）。
-		b, _ := os.ReadFile(path)
-		var st daemonState
-		if err := json.Unmarshal(b, &st); err != nil || st.Version != stateVersion {
-			t.Errorf("空 state 序列化异常: %s", b)
-		}
-		if strings.Contains(string(b), ": null") {
-			t.Errorf("空 state 含 null 字段: %s", b)
-		}
-	})
+	dir := t.TempDir()
+	setStatePathForTest(filepath.Join(dir, "state.json"))
+	t.Cleanup(func() { setStatePathForTest("") })
+
+	sm := &StateManager{favorites: []string{}, favoritesSet: map[string]bool{}}
+	sm.saveState()
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "state.json" {
+		t.Errorf("dir contains residue: %v", entries)
+	}
 }
 
-// TestSaveState_Concurrent 并发 saveState（异步挂点场景）不 panic 且
-// 最后写入合法。go test -race 下验证锁正确性。校验必须是**完整合法
-// JSON 且字段完备**——曾经的 tmp 写交错 bug 产出混合内容，子串校验
-// 抓不住（review 发现）。
 func TestSaveState_Concurrent(t *testing.T) {
-	withStatePath(t, func(path string) {
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
-		sm := NewStateManager(database)
-		var wg sync.WaitGroup
-		for i := 0; i < 8; i++ {
-			wg.Add(1)
-			go func(i int) {
-				defer wg.Done()
-				sm.mu.Lock()
-				sm.favorites = []string{fmt.Sprintf("ses_%d", i)}
-				sm.favoritesSet = map[string]bool{fmt.Sprintf("ses_%d", i): true}
-				sm.mu.Unlock()
-				sm.saveState()
-			}(i)
-		}
-		wg.Wait()
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read: %v", err)
-		}
-		var st daemonState
-		if err := json.Unmarshal(b, &st); err != nil {
-			t.Fatalf("并发写后 JSON 不完整（写交错）: %v\n%s", err, b)
-		}
-		if st.Version != stateVersion || len(st.Favorites) != 1 || len(st.Stuck) != 0 {
-			t.Errorf("并发写后字段异常: %+v", st)
-		}
-		// 无残留 tmp 文件（CreateTemp 唯一名 + rename 成功消费）。
-		entries, _ := os.ReadDir(filepath.Dir(path))
-		for _, e := range entries {
-			if strings.Contains(e.Name(), ".tmp-") {
-				t.Errorf("tmp 残留: %s", e.Name())
-			}
-		}
-	})
+	dir := t.TempDir()
+	setStatePathForTest(filepath.Join(dir, "state.json"))
+	t.Cleanup(func() { setStatePathForTest("") })
+
+	sm := &StateManager{
+		stateMap:     make(map[string]*SessionState),
+		favorites:    []string{},
+		favoritesSet: map[string]bool{},
+	}
+	done := make(chan struct{})
+	for i := 0; i < 8; i++ {
+		go func() {
+			sm.saveState()
+			done <- struct{}{}
+		}()
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
+
+	// 并发写后文件必须仍是合法 JSON。
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var probe map[string]interface{}
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		t.Fatalf("concurrent save produced corrupt file: %v", err)
+	}
 }
 
-// TestRestoreDeferredUntilSync 初次 sync 失败时 restore 不丢 stuck：
-// 恢复逻辑本身与触发时机解耦（Run 的 ticker 补跑由代码审查保证，此处
-// 锁定 restoreState 在 stateMap 就绪后调用即可恢复完整语义）。
 func TestRestoreDeferredUntilSync(t *testing.T) {
-	withStatePath(t, func(path string) {
-		// 先写一份带 stuck 的 state。
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
-		sm := NewStateManager(database)
-		sm.mu.Lock()
-		sm.stateMap["ses_k"] = &SessionState{SessionID: "ses_k", Status: StatusPermission, PermType: "bash"}
-		sm.mu.Unlock()
-		sm.saveState()
+	// Run() 里 restoreState 在初次 syncFromDB 成功之后才调用（收藏剪枝
+	// 依赖 DB 数据）。这里只验证 restoreState 本身不依赖 stateMap 预填充
+	// ——v3 收藏恢复不查 stateMap。
+	path := filepath.Join(t.TempDir(), "state.json")
+	setStatePathForTest(path)
+	t.Cleanup(func() { setStatePathForTest("") })
 
-		// 模拟重启 + 初次 sync 失败（stateMap 空）→ 此时 restore 会丢。
-		sm2 := NewStateManager(database)
-		sm2.restoreState() // stateMap 空：stuck 全部按孤儿丢弃（预期）
-		sm2.mu.Lock()
-		if len(sm2.favorites) != 0 {
-			t.Errorf("意外恢复收藏: %v", sm2.favorites)
-		}
-		sm2.mu.Unlock()
+	st := daemonState{Version: 3, SavedAt: time.Now().UnixMilli(), Favorites: []string{"ses_gone"}}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-		// ticker 补跑：sync 成功（stateMap 灌入）后再 restore——完整恢复。
-		sm2.mu.Lock()
-		sm2.stateMap["ses_k"] = &SessionState{SessionID: "ses_k", Status: StatusIdle}
-		sm2.mu.Unlock()
-		sm2.restoreState()
-		sm2.mu.Lock()
-		defer sm2.mu.Unlock()
-		if sm2.stateMap["ses_k"].Status != StatusPermission || sm2.stateMap["ses_k"].PermType != "bash" {
-			t.Errorf("延迟恢复失败: %+v", sm2.stateMap["ses_k"])
-		}
-	})
+	sm := &StateManager{
+		stateMap:     make(map[string]*SessionState), // 空：DB 尚未同步
+		favorites:    []string{},
+		favoritesSet: map[string]bool{},
+	}
+	sm.restoreState()
+	if len(sm.favorites) != 1 || sm.favorites[0] != "ses_gone" {
+		t.Errorf("favorites = %v, want [ses_gone]（孤儿交给既有剪枝机制）", sm.favorites)
+	}
 }
 
-// TestSaveState_ProcessRetention 进程映射只保存 LastSeenAt 在保留窗口内的
-// 条目；过期条目不落盘。
-func TestSaveState_ProcessRetention(t *testing.T) {
-	withStatePath(t, func(path string) {
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
-		sm := NewStateManager(database)
-		now := time.Now()
-		sm.mu.Lock()
-		sm.sessionProcess["ses_fresh"] = &ProcessInfo{PID: 111, TMUXPane: "%1", TMUXSession: "$1", LastSeenAt: now.UnixMilli()}
-		sm.sessionProcess["ses_stale"] = &ProcessInfo{PID: 222, LastSeenAt: now.Add(-10 * time.Minute).UnixMilli()}
-		sm.mu.Unlock()
-		sm.saveState()
+// TestRestoreState_LegacyVersionsAccepted：v1/v2 旧文件（含 stuck/processes
+// 段）正常加载——收藏恢复，多余段静默忽略。
+func TestRestoreState_LegacyVersionsAccepted(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	setStatePathForTest(path)
+	t.Cleanup(func() { setStatePathForTest("") })
 
-		b, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatalf("read: %v", err)
-		}
-		var st daemonState
-		if err := json.Unmarshal(b, &st); err != nil {
-			t.Fatalf("parse: %v", err)
-		}
-		if st.Version != 2 {
-			t.Errorf("version = %d, want 2", st.Version)
-		}
-		if len(st.Processes) != 1 {
-			t.Fatalf("processes = %+v, want only fresh entry", st.Processes)
-		}
-		if st.Processes[0].SessionID != "ses_fresh" || st.Processes[0].PID != 111 || st.Processes[0].TmuxPane != "%1" {
-			t.Errorf("fresh entry fields: %+v", st.Processes[0])
-		}
-	})
+	legacy := map[string]interface{}{
+		"version":   2,
+		"savedAt":   123,
+		"favorites": []string{"ses_old"},
+		"stuck":     []map[string]interface{}{{"sessionId": "ses_x", "status": "PERMISSION"}},
+		"processes": []map[string]interface{}{{"sessionId": "ses_x", "pid": 1, "lastSeenAt": 1}},
+	}
+	b, _ := json.Marshal(legacy)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sm := &StateManager{favorites: []string{}, favoritesSet: map[string]bool{}}
+	sm.restoreState()
+	if len(sm.favorites) != 1 || sm.favorites[0] != "ses_old" {
+		t.Errorf("favorites = %v, want [ses_old]", sm.favorites)
+	}
 }
 
-// TestRestoreState_Processes_Liveness 进程映射恢复：活进程（本测试进程）
-// 灌回 sessionProcess/pidIndex，死 pid 跳过。
-func TestRestoreState_Processes_Liveness(t *testing.T) {
-	withStatePath(t, func(path string) {
-		st := daemonState{
-			Version:   stateVersion,
-			Favorites: []string{},
-			Stuck:     []stuckRecord{},
-			Processes: []processRecord{
-				{SessionID: "ses_live", PID: int64(os.Getpid()), TmuxPane: "%5", TmuxSession: "$9", LastSeenAt: time.Now().UnixMilli()},
-				{SessionID: "ses_dead", PID: -1, LastSeenAt: time.Now().UnixMilli()}, // PID<=0 无效
-			},
-		}
-		b, _ := json.Marshal(&st)
-		if err := os.WriteFile(path, b, 0o644); err != nil {
-			t.Fatalf("write: %v", err)
-		}
+// TestRestoreState_FutureVersionRejected：更高版本静默跳过（全新开始）。
+func TestRestoreState_FutureVersionRejected(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	setStatePathForTest(path)
+	t.Cleanup(func() { setStatePathForTest("") })
 
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
-		sm := NewStateManager(database)
-		sm.restoreState()
+	st := daemonState{Version: 99, Favorites: []string{"ses_x"}}
+	b, _ := json.Marshal(st)
+	if err := os.WriteFile(path, b, 0o644); err != nil {
+		t.Fatal(err)
+	}
 
-		sm.mu.Lock()
-		defer sm.mu.Unlock()
-		info, ok := sm.sessionProcess["ses_live"]
-		if !ok || info == nil {
-			t.Fatal("live process entry not restored")
-		}
-		if info.TMUXPane != "%5" || info.TMUXSession != "$9" {
-			t.Errorf("restored fields: %+v", info)
-		}
-		if _, ok := sm.pidIndex[int64(os.Getpid())]["ses_live"]; !ok {
-			t.Error("pidIndex not populated for live pid")
-		}
-		if _, ok := sm.sessionProcess["ses_dead"]; ok {
-			t.Error("dead/invalid pid entry should not be restored")
-		}
-	})
-}
-
-// TestRestoreState_V1FileAccepted v1 state.json（无进程段）正常加载。
-func TestRestoreState_V1FileAccepted(t *testing.T) {
-	withStatePath(t, func(path string) {
-		v1 := `{"version":1,"savedAt":1000,"favorites":["ses_old"],"stuck":[]}`
-		if err := os.WriteFile(path, []byte(v1), 0o644); err != nil {
-			t.Fatalf("write: %v", err)
-		}
-		database := setupDBWithData(t, func(wdb *sql.DB) {})
-		defer database.Close()
-		sm := NewStateManager(database)
-		sm.restoreState()
-		sm.mu.Lock()
-		defer sm.mu.Unlock()
-		if !sm.favoritesSet["ses_old"] {
-			t.Error("v1 favorites should be restored")
-		}
-	})
+	sm := &StateManager{favorites: []string{}, favoritesSet: map[string]bool{}}
+	sm.restoreState()
+	if len(sm.favorites) != 0 {
+		t.Errorf("favorites = %v, want empty for future version", sm.favorites)
+	}
 }

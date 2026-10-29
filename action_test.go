@@ -143,9 +143,6 @@ func TestRunAction_Delete(t *testing.T) {
 	if act.Action != "delete" {
 		t.Errorf("action = %q, want delete", act.Action)
 	}
-	if !act.Cascade {
-		t.Error("cascade = false, want true (CLI delete opts in to server-side subtree expansion)")
-	}
 	if len(act.SessionIDs) != 1 || act.SessionIDs[0] != "ses_s1" {
 		t.Errorf("sessionIDs = %v, want [ses_s1]", act.SessionIDs)
 	}

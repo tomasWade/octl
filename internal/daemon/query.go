@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/tomasWade/octl/internal/paths"
-	"github.com/tomasWade/octl/internal/plugins"
 )
 
 // queryChannel 是 query 子命令使用的订阅频道名：daemon 对它没有任何推送
@@ -52,7 +51,6 @@ func dialSubscribed(socketPath string, timeout time.Duration) (net.Conn, *bufio.
 	sub := SubscribeMsg{
 		Type:     "subscribe",
 		Channels: []string{queryChannel},
-		Version:  plugins.ProtocolMD5(),
 	}
 	if err := json.NewEncoder(conn).Encode(&sub); err != nil {
 		_ = conn.Close()

@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	_ "modernc.org/sqlite"
+
+	"github.com/tomasWade/octl/internal/dbtest"
 )
 
 func TestGetLastMessageRoleCompleted_LastMessage(t *testing.T) {
@@ -90,12 +92,27 @@ func TestGetLastMessageRoleCompleted_Ordering(t *testing.T) {
 }
 
 func TestGetLastMessageRoleCompleted_MissingCompleted(t *testing.T) {
-	d, _ := setupTestDB(t)
+	d, dir := setupTestDB(t)
 	defer d.Close()
 
-	// msg-2 has data '{"role": "assistant"}' without time.completed —
-	// the message is still being generated, so completedMs must be 0.
-	_, completed, err := d.GetLastMessageRoleCompleted("session-1")
+	// v2 里流式生成中的 assistant 消息没有 time.completed——
+	// 补一个未完成末条消息的 session 验证 completedMs 为 0。
+	wdb, err := sql.Open("sqlite", filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatalf("open writable DB: %v", err)
+	}
+	dbtest.InsertSession(t, wdb, dbtest.SessionSpec{
+		ID: "session-wip", ProjectID: "proj-1", Directory: "/test/wip", Title: "WIP Session",
+		TimeCreated: 1700000500000, TimeUpdated: 1700000600000,
+	})
+	dbtest.InsertMessage(t, wdb, dbtest.MsgSpec{
+		ID: "msg-wip", SessionID: "session-wip", Type: "assistant", Seq: 1,
+		Texts: []string{"still streaming"}, CreatedMs: 1700000501000,
+		// CompletedMs 为 0 → 未完成
+	})
+	wdb.Close()
+
+	_, completed, err := d.GetLastMessageRoleCompleted("session-wip")
 	if err != nil {
 		t.Fatalf("GetLastMessageRoleCompleted() error = %v", err)
 	}
@@ -114,16 +131,15 @@ func TestGetLastMessageRoleCompleted_WithCompleted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open writable DB: %v", err)
 	}
-	_, err = wdb.Exec(`
-INSERT INTO session (id, project_id, slug, directory, title, time_created, time_updated)
-VALUES ('session-done', 'proj-1', 'done', '/test/done', 'Done Session', 1700000500000, 1700000600000);
-INSERT INTO message (id, session_id, data, time_created)
-VALUES ('msg-done', 'session-done', '{"role":"assistant","time":{"created":1700000501000,"completed":1700000509000}}', 1700000501000);
-`)
-	if err != nil {
-		wdb.Close()
-		t.Fatalf("insert: %v", err)
-	}
+	dbtest.InsertSession(t, wdb, dbtest.SessionSpec{
+		ID: "session-done", ProjectID: "proj-1", Directory: "/test/done", Title: "Done Session",
+		TimeCreated: 1700000500000, TimeUpdated: 1700000600000,
+	})
+	dbtest.InsertMessage(t, wdb, dbtest.MsgSpec{
+		ID: "msg-done", SessionID: "session-done", Type: "assistant", Seq: 1,
+		Texts: []string{"all done"}, CreatedMs: 1700000501000,
+		CompletedMs: 1700000509000,
+	})
 	wdb.Close()
 
 	role, completed, err := d.GetLastMessageRoleCompleted("session-done")

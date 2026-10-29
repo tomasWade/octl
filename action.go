@@ -70,7 +70,7 @@ func newActionFlagSet(name string) (*flag.FlagSet, *bool, *string, *int) {
 
 // runActionDelete 处理 "octl delete <sessionId>..."：多参数批量删除，
 // sessionId 支持模糊匹配；tty 下默认弹出确认提示（--yes 跳过），非 tty
-// 直接执行。删除请求带 Cascade=true，由 daemon 把目标扩展为"自身 + 全部
+// 直接执行。v2 的删除级联由 server 内置，请求 ID 直接下发。
 // 后代"级联删除，不会留下孤儿 session（该字段缺省为 false，TUI/sidebar
 // 等既有客户端行为不受影响）。
 //
@@ -143,7 +143,7 @@ func runActionDelete(args []string) int {
 		for _, t := range targets {
 			ids = append(ids, t.id)
 		}
-		res, err = actionOnce(*socketPath, daemon.ActionMsg{Action: "delete", SessionIDs: ids, Cascade: true}, timeout)
+		res, err = actionOnce(*socketPath, daemon.ActionMsg{Action: "delete", SessionIDs: ids}, timeout)
 		if err != nil {
 			return cliFatal("octl delete", err)
 		}

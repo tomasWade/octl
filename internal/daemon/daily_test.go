@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -15,18 +16,23 @@ import (
 
 // dailySeed 提供常用插入语句的快捷方式（表结构由 setupDBWithData 创建）。
 func dailyInsertSession(wdb *sql.DB, id, projectID, title string, created, updated, archived int64) {
-	wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+	wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 		time_created, time_updated, time_archived)
 		VALUES (?, ?, '', ?, '/w', ?, '1.0', ?, ?, ?)`,
 		id, projectID, id, title, created, updated, archived)
 }
 
 func dailyInsertMessage(wdb *sql.DB, id, sessionID, role, text string, created int64) {
-	wdb.Exec(`INSERT INTO message (id, session_id, data, time_created)
-		VALUES (?, ?, ?, ?)`, id, sessionID, `{"role":"`+role+`"}`, created)
-	wdb.Exec(`INSERT INTO part (id, message_id, session_id, data, time_created)
-		VALUES (?, ?, ?, ?, ?)`,
-		id+"-p1", id, sessionID, `{"type":"text","text":`+mustJSONString(text)+`}`, created)
+	// v2：user 文本平铺在 $.text；assistant 文本在 content 数组。
+	var data string
+	if role == "user" {
+		data = `{"time":{"created":` + fmt.Sprintf("%d", created) + `},"text":` + mustJSONString(text) + `}`
+	} else {
+		data = `{"time":{"created":` + fmt.Sprintf("%d", created) + `,"completed":` + fmt.Sprintf("%d", created+1) + `},"content":[{"type":"text","text":` + mustJSONString(text) + `}]}`
+	}
+	wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data)
+		VALUES (?, ?, ?, (SELECT COALESCE(MAX(seq),0)+1 FROM session_message WHERE session_id = ?), ?, ?, ?)`,
+		id, sessionID, role, sessionID, created, created, data)
 }
 
 func mustJSONString(s string) string {
@@ -230,14 +236,13 @@ func TestBuildDailyDigest_StuckStates(t *testing.T) {
 	defer database.Close()
 
 	sm := NewStateManager(database)
-	sm.processEvent(marshalEvent(t, "permission.asked", map[string]interface{}{"sessionID": "s-perm"}))
-	sm.processEvent(marshalEvent(t, "session.error", map[string]interface{}{
+	sm.processEvent(marshalEvent(t, "permission.asked", map[string]interface{}{"sessionID": "s-perm", "action": "shell", "resources": []string{"ls"}}))
+	sm.processEvent(marshalEvent(t, "session.execution.failed", map[string]interface{}{
 		"sessionID": "s-err",
-		"error":     map[string]interface{}{"name": "e"},
+		"error":     "boom",
 	}))
-	sm.processEvent(marshalEvent(t, "session.status", map[string]interface{}{
+	sm.processEvent(marshalEvent(t, "session.execution.started", map[string]interface{}{
 		"sessionID": "s-busy",
-		"status":    map[string]interface{}{"type": "busy"},
 	}))
 
 	d, err := sm.buildDailyDigest(10000, 20000)

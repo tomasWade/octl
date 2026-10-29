@@ -15,7 +15,6 @@ type KeyMap struct {
 	One      key.Binding
 	Two      key.Binding
 	Three    key.Binding
-	Four     key.Binding
 }
 
 // Keys 持有全局按键绑定。
@@ -50,10 +49,6 @@ var Keys = KeyMap{
 	),
 	Three: key.NewBinding(
 		key.WithKeys("3"),
-		key.WithHelp("3", "stats"),
-	),
-	Four: key.NewBinding(
-		key.WithKeys("4"),
-		key.WithHelp("4", "help"),
+		key.WithHelp("3", "help"),
 	),
 }

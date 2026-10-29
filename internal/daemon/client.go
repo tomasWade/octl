@@ -9,7 +9,6 @@ import (
 	"sync"
 
 	"github.com/tomasWade/octl/internal/paths"
-	"github.com/tomasWade/octl/internal/plugins"
 )
 
 // SocketClient is a Unix socket client that connects to an octl daemon,
@@ -90,7 +89,6 @@ func (c *SocketClient) Subscribe() error {
 	return c.write(SubscribeMsg{
 		Type:     "subscribe",
 		Channels: []string{"snapshot"},
-		Version:  plugins.ProtocolMD5(),
 	})
 }
 
@@ -99,7 +97,6 @@ func (c *SocketClient) SubscribeView() error {
 	return c.write(SubscribeMsg{
 		Type:     "subscribe",
 		Channels: []string{"view"},
-		Version:  plugins.ProtocolMD5(),
 	})
 }
 

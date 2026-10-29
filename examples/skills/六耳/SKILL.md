@@ -21,12 +21,10 @@ description: >-
 
 ```bash
 octl query snaps              # 表格输出
-octl query snaps --json       # 结构化（含 processInfo）
+octl query snaps --json       # 结构化数据
 ```
 
 状态语义：`BUSY` 工作中 / `RETRY` 重试中 / `IDLE` 空闲 / `PERMISSION` 等权限确认（🟡 最值得看，可能有人--包括你--忘了回）/ `ERROR` 出错 / `ARCHIVED` 已归档。
-
-JSON 里活跃 session 带 `processInfo`（`pid`/`tmuxPane`/`tmuxSession`，hook 插件上报）——这是进程深挖的入口；缺失说明该 session 无 opencode 进程附着（已退出或纯历史）。
 
 ## 2. 对话深挖：最后在说什么
 

@@ -13,7 +13,6 @@ import (
 	"os/signal"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -22,7 +21,6 @@ import (
 	"github.com/tomasWade/octl/internal/db"
 	"github.com/tomasWade/octl/internal/manage"
 	"github.com/tomasWade/octl/internal/paths"
-	"github.com/tomasWade/octl/internal/plugins"
 	"github.com/tomasWade/octl/internal/shadow"
 	"github.com/tomasWade/octl/internal/types"
 )
@@ -36,10 +34,8 @@ const (
 type connRole int
 
 const (
-	// roleEventSource receives no snapshots; each line is treated as an event.
-	roleEventSource connRole = iota
 	// roleSubscriber receives snapshot broadcasts after sending a subscribe message.
-	roleSubscriber
+	roleSubscriber connRole = iota
 )
 
 // clientConn wraps a single Unix socket connection and its role.
@@ -49,7 +45,6 @@ type clientConn struct {
 	channels []string
 	enc      *json.Encoder
 	mu       sync.Mutex
-	pid      int64 // OS pid of the event-source process, captured from the first event
 }
 
 // write sends a JSON message to the connection. Errors are ignored; the caller
@@ -71,19 +66,23 @@ type StateManager struct {
 	retentionDays    int        // 影子库保留期（天）；0 = 永不过期
 	mu               sync.RWMutex
 	stateMap         map[string]*SessionState
-	sessionProcess   map[string]*ProcessInfo       // sessionID -> latest process info
-	pidIndex         map[int64]map[string]struct{} // pid -> set of sessionIDs
-	favorites        []string                      // 有序收藏 sessionID 列表，保持插入顺序
-	favoritesSet     map[string]bool               // O(1) 成员检查
-	eventCh          chan []byte                   // raw JSON events from event-source connections
-	snapshotCh       chan []SessionState           // in-process snapshots for integration tests (not consumed by production TUI)
-	clients          []*clientConn                 // active subscriber connections
+	favorites        []string // 有序收藏 sessionID 列表，保持插入顺序
+	favoritesSet     map[string]bool
+	eventCh          chan []byte // raw JSON events（SSE goroutine 灌入）
+	snapshotCh       chan []SessionState
+	clients          []*clientConn
 	clientsMu        sync.Mutex
-	customSocketPath string        // custom socket path; empty = use default
-	ln               net.Listener  // Unix socket listener, stored for Close()
-	closeOnce        sync.Once     // guards Close()
-	dbSyncInterval   time.Duration // period between DB syncs
-	eventStaleAfter  time.Duration // age after which event state is DB-overridden
+	customSocketPath string // custom socket path; empty = use default
+	ln               net.Listener
+	closeOnce        sync.Once
+	dbSyncInterval   time.Duration
+	eventStaleAfter  time.Duration
+
+	// opencode v2 共享 server 客户端与连接态。
+	oc           *OCClient  // nil = service.json 不存在（DB-only 降级）
+	ocMu         sync.Mutex // 保护 oc 的重发现写回
+	serverOnline bool       // SSE 流当前是否连着（ViewStats.ServerOnline）
+	sseCancel    context.CancelFunc
 }
 
 // NewStateManager creates a StateManager backed by the given database with
@@ -99,8 +98,6 @@ func NewStateManagerWithSocket(database *db.DB, socketPath string) *StateManager
 	return &StateManager{
 		db:               database,
 		stateMap:         make(map[string]*SessionState),
-		sessionProcess:   make(map[string]*ProcessInfo),
-		pidIndex:         make(map[int64]map[string]struct{}),
 		favorites:        make([]string, 0),
 		favoritesSet:     make(map[string]bool),
 		eventCh:          make(chan []byte, 100),
@@ -168,63 +165,6 @@ func isSocketActive(path string) bool {
 	return true
 }
 
-// alignPluginsMu 串行化 alignPlugins（mismatch 兜底可能被多个连接并发触发）。
-var alignPluginsMu sync.Mutex
-
-// pluginsDirOverride 供测试注入插件对齐目录；空时用默认目录。
-var pluginsDirOverride string
-
-// omarchyDirOverride 供测试注入 omarchy bar-widget 对齐目录；空时用默认目录。
-var omarchyDirOverride string
-
-// alignPlugins 把内嵌模板的渲染结果写入默认插件目录
-// （~/.config/opencode/plugins/），md5 不一致才写。两个触发点：daemon 启动
-// 时、收到版本不符的 subscribe 时。由此升级流程收敛为「替换二进制 + 重启
-// daemon」：磁盘立即对齐，新启动的 opencode 直接用新插件；运行中实例的
-// sidebar 被拒后弹出「重启」按钮，由用户点击原地重启加载新插件（opencode
-// 对 TUI 插件无热重载，1.18.30 实测）。失败只记日志不阻塞。
-//
-// OCTL_NO_SIDEBAR 开启时 Generate 内部跳过 sidebar 文件（缺失不创建、
-// 存在不覆盖），hook 照常对齐——「daemon 把用户删掉的 sidebar 写回来」
-// 即由该开关根除；协议 MD5 口径不变，hook 版本常量与 daemon 比对值恒一致。
-//
-// omarchy bar-widget（octl.sessions）为条件对齐：仅当其 manifest.json
-// 已存在（用户经 `octl install --omarchy` 装过）才重写三件套，让版本
-// 漂移经「重写 → omarchy file-watch 热重载 → 新 MD5 重连」自愈；未装过
-// 的机器零足迹（非 omarchy 环境不凭空创建 ~/.config/omarchy/）。
-func alignPlugins() {
-	alignPluginsMu.Lock()
-	defer alignPluginsMu.Unlock()
-	dir := pluginsDirOverride
-	if dir == "" {
-		var err error
-		dir, err = plugins.DefaultOutputDir()
-		if err != nil {
-			log.Printf("[daemon] align plugins: resolve dir: %v", err)
-			return
-		}
-	}
-	if err := plugins.Generate(dir); err != nil {
-		log.Printf("[daemon] align plugins: %v", err)
-	}
-
-	omarchyDir := omarchyDirOverride
-	if omarchyDir == "" {
-		var err error
-		omarchyDir, err = plugins.DefaultOmarchyPluginDir()
-		if err != nil {
-			log.Printf("[daemon] align omarchy widget: resolve dir: %v", err)
-			return
-		}
-	}
-	if _, err := os.Stat(filepath.Join(omarchyDir, "manifest.json")); err != nil {
-		return
-	}
-	if err := plugins.GenerateOmarchyWidget(omarchyDir); err != nil {
-		log.Printf("[daemon] align omarchy widget: %v", err)
-	}
-}
-
 // Run starts the state manager event loop and blocks until a fatal error
 // occurs. It performs an initial DB sync, listens on a Unix socket for
 // events and subscriber connections, runs a periodic DB sync every 30 s,
@@ -254,11 +194,6 @@ func (sm *StateManager) Run() error {
 
 	// Remove any stale socket file from a previous run.
 	_ = os.Remove(sockPath)
-
-	// 启动对齐插件文件：把内嵌模板渲染结果写入默认插件目录（md5 不一致
-	// 才写），保证升级二进制并重启 daemon 后磁盘立即与当前协议一致。
-	// 失败只记日志（alignPlugins 内部处理），退化为人工 octl install。
-	alignPlugins()
 
 	// Start listening on the Unix socket BEFORE the initial DB sync: clients
 	// (TUI/sidebar/hook) can connect and complete their subscribe immediately
@@ -325,10 +260,17 @@ func (sm *StateManager) Run() error {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
+	// opencode v2 共享 server：服务发现 + SSE 订阅。service.json 不存在
+	//（server 未跑过）不致命——DB-only 降级运行，周期重试发现。
+	sm.startSSE(ctx)
+
 	for {
 		select {
 		case <-ctx.Done():
 			// Flush persisted in-memory state before shutdown.
+			if sm.sseCancel != nil {
+				sm.sseCancel()
+			}
 			sm.saveState()
 			return nil
 
@@ -381,68 +323,42 @@ func (sm *StateManager) handleConn(conn net.Conn) {
 
 	cl := &clientConn{conn: conn, enc: json.NewEncoder(conn)}
 
-	// Read the first line to classify the connection.
+	// v2 起 daemon 的事件来自共享 server 的 SSE 流，socket 连接只接受
+	// 订阅者（TUI / CLI）。第一条消息不是 subscribe 就直接断开。
 	if sc.Scan() {
 		line := make([]byte, len(sc.Bytes()))
 		copy(line, sc.Bytes())
 
 		var msg SubscribeMsg
-		if err := json.Unmarshal(line, &msg); err == nil && msg.Type == "subscribe" {
-			cl.role = roleSubscriber
-			cl.channels = msg.Channels
-			if len(cl.channels) == 0 {
-				cl.channels = []string{"snapshot"}
-			}
+		if err := json.Unmarshal(line, &msg); err != nil || msg.Type != "subscribe" {
+			log.Printf("[daemon] rejecting non-subscriber connection from %s", conn.RemoteAddr())
+			return
+		}
+		cl.role = roleSubscriber
+		cl.channels = msg.Channels
+		if len(cl.channels) == 0 {
+			cl.channels = []string{"snapshot"}
+		}
 
-			// 版本比对：客户端必须携带与当前协议一致的 Version，否则拒绝订阅。
-			// 拒绝前触发插件对齐兜底（防文件被手改/删除导致的漂移）：写盘后仍
-			// 拒绝本次订阅——旧代码客户端停止重连并在 sidebar 弹出「重启」
-			// 按钮，由用户决定何时原地重启加载新插件。
-			if msg.Version != plugins.ProtocolMD5() {
-				log.Printf("[daemon] subscribe version mismatch: client=%s got=%s want=%s", conn.RemoteAddr(), msg.Version, plugins.ProtocolMD5())
-				alignPlugins()
-				cl.write(ResponseMsg{
-					Type:  "response",
-					Ok:    false,
-					Error: VersionMismatchError,
-				})
-				return
-			}
-
-			sm.addClient(cl)
-			log.Printf("[daemon] subscriber registered channels=%v", cl.channels)
-			cl.write(SubscribedMsg{Type: "subscribed", Channels: cl.channels})
-			if containsChannel(cl.channels, "snapshot") {
-				sm.pushSnapshotTo(cl)
-			}
-			if containsChannel(cl.channels, "view") {
-				sm.pushViewTo(cl)
-			}
-		} else {
-			cl.role = roleEventSource
-			if pid := parsePIDFromRaw(line); pid > 0 {
-				cl.pid = pid
-			}
-			sm.eventCh <- line
+		sm.addClient(cl)
+		log.Printf("[daemon] subscriber registered channels=%v", cl.channels)
+		cl.write(SubscribedMsg{Type: "subscribed", Channels: cl.channels})
+		if containsChannel(cl.channels, "snapshot") {
+			sm.pushSnapshotTo(cl)
+		}
+		if containsChannel(cl.channels, "view") {
+			sm.pushViewTo(cl)
 		}
 	}
 
-	// Continue reading according to the connection role.
+	// Continue serving subscriber messages.
 	for sc.Scan() {
 		line := make([]byte, len(sc.Bytes()))
 		copy(line, sc.Bytes())
-
-		if cl.role == roleSubscriber {
-			sm.handleSubscriberMsg(cl, line)
-		} else {
-			sm.eventCh <- line
-		}
+		sm.handleSubscriberMsg(cl, line)
 	}
 
 	sm.removeClient(cl)
-	if cl.pid > 0 {
-		sm.onDisconnect(cl.pid)
-	}
 }
 
 // addClient registers a subscriber connection.
@@ -693,6 +609,8 @@ func (sm *StateManager) handleActionMsg(cl *clientConn, action ActionMsg) {
 		summary = sm.handleUnfavoriteAction(action)
 	case "purge":
 		summary = sm.shadowPurgeAction(action)
+	case "permissionReply":
+		summary = sm.handlePermissionReplyAction(action)
 	default:
 		cl.write(ResultMsg{Type: "result", Action: action.Action, Error: "unknown action: " + action.Action})
 		return
@@ -709,17 +627,13 @@ func (sm *StateManager) handleActionMsg(cl *clientConn, action ActionMsg) {
 	sm.pushView()
 }
 
-// handleDeleteAction deletes the requested sessions and, if applicable, the project row.
-// action.Cascade 为 true 时先把请求的 ID 集合扩展为"自身 + 全部后代"
-// （服务端级联，见 expandSessionTree）；缺省 false 保持原语义（只删请求的
-// ID，级联由调用方决定——TUI dashboard/sidebar 客户端收集全量、Favorites
-// 只删选中条目），保证既有客户端行为不受影响。删除成功后同步清理收藏
+// handleDeleteAction deletes the requested sessions and, if applicable, the
+// project row. v2 的 `opencode session delete` / DELETE API 内置级联
+// （"Delete a session and its child sessions"，实测 3 层树一次删净），
+// 请求 ID 即可直接下发，客户端无需再收集后代。删除成功后同步清理收藏
 // 列表中的对应 session，保证收藏数据不会被已删除 session 污染。
 func (sm *StateManager) handleDeleteAction(action ActionMsg) manage.Summary {
 	ids := action.SessionIDs
-	if action.Cascade {
-		ids = sm.expandSessionTree(ids)
-	}
 	// 删除前同步抢救镜像：此刻 opencode DB 行还在，是唯一确定性定格全史
 	// 的机会（事件路径的抢救大概率扑空——opencode 先删行再广播）。
 	// 同步执行而非 goroutine：必须赶在 BatchDelete 破坏数据之前完成。
@@ -757,45 +671,6 @@ func (sm *StateManager) handleDeleteAction(action ActionMsg) manage.Summary {
 	go sm.shadowMarkDeleted(deletedOK)
 
 	return summary
-}
-
-// expandSessionTree 按 DB 的 parent_id 关系把 session ID 集合扩展为
-// "自身 + 全部后代"：从每个输入 ID 出发做显式栈 DFS，visited 去重保证
-// 多输入交集只删一次、parentId 环不死循环；自引用（parent == self）按
-// 叶子处理。DB 中不存在的输入 ID 原样保留（后续 BatchDelete 会给出对应
-// 的失败条目）。ListSessions 失败时退化为只删指定 ID，不让整个 action 失败。
-func (sm *StateManager) expandSessionTree(ids []string) []string {
-	if len(ids) == 0 {
-		return ids
-	}
-	sessions, err := sm.db.ListSessions()
-	if err != nil {
-		return ids
-	}
-
-	children := make(map[string][]string)
-	for _, s := range sessions {
-		if s.ParentID != "" && s.ParentID != s.ID {
-			children[s.ParentID] = append(children[s.ParentID], s.ID)
-		}
-	}
-
-	seen := make(map[string]bool, len(ids))
-	out := make([]string, 0, len(ids))
-	for _, id := range ids {
-		stack := []string{id}
-		for len(stack) > 0 {
-			cur := stack[len(stack)-1]
-			stack = stack[:len(stack)-1]
-			if seen[cur] {
-				continue
-			}
-			seen[cur] = true
-			out = append(out, cur)
-			stack = append(stack, children[cur]...)
-		}
-	}
-	return out
 }
 
 // handleExportAction exports the requested sessions to /tmp/octl-exports.
@@ -952,6 +827,71 @@ func (sm *StateManager) removeFavorite(sid string) {
 		}
 	}
 	delete(sm.favoritesSet, sid)
+}
+
+// handlePermissionReplyAction 远程回复一条权限请求（v2 新能力）：
+// action.SessionID 定位线，RequestID 缺省时先用内存态锚点（permission.asked
+// 时记下），再查 API 取第一条 pending。decision 合法值：once | always |
+// reject；server 接受后 permission.replied 事件驱动状态迁移，本地不改状态。
+func (sm *StateManager) handlePermissionReplyAction(action ActionMsg) manage.Summary {
+	sid := strings.TrimSpace(action.SessionID)
+	if sid == "" {
+		return manage.Summary{Total: 1, Failed: 1, Results: []manage.OpResult{{
+			SessionID: sid, Action: "permissionReply", Success: false,
+			Error: "sessionID is required",
+		}}}
+	}
+	decision := action.PermissionDecision
+	switch decision {
+	case "once", "always", "reject":
+	default:
+		return manage.Summary{Total: 1, Failed: 1, Results: []manage.OpResult{{
+			SessionID: sid, Action: "permissionReply", Success: false,
+			Error: "invalid decision (want once|always|reject): " + decision,
+		}}}
+	}
+
+	sm.ocMu.Lock()
+	client := sm.oc
+	sm.ocMu.Unlock()
+	if client == nil {
+		return manage.Summary{Total: 1, Failed: 1, Results: []manage.OpResult{{
+			SessionID: sid, Action: "permissionReply", Success: false,
+			Error: "opencode server offline",
+		}}}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	reqID := action.PermissionRequestID
+	if reqID == "" {
+		sm.mu.RLock()
+		if st, ok := sm.stateMap[sid]; ok {
+			reqID = st.PermRequestID
+		}
+		sm.mu.RUnlock()
+	}
+	if reqID == "" {
+		reqs, err := client.PendingPermissions(ctx, sid)
+		if err != nil || len(reqs) == 0 {
+			return manage.Summary{Total: 1, Failed: 1, Results: []manage.OpResult{{
+				SessionID: sid, Action: "permissionReply", Success: false,
+				Error: "no pending permission request",
+			}}}
+		}
+		reqID = reqs[0].ID
+	}
+
+	if err := client.ReplyPermission(ctx, sid, reqID, decision); err != nil {
+		return manage.Summary{Total: 1, Failed: 1, Results: []manage.OpResult{{
+			SessionID: sid, Action: "permissionReply", Success: false,
+			Error: err.Error(),
+		}}}
+	}
+	return manage.Summary{Total: 1, Succeeded: 1, Results: []manage.OpResult{{
+		SessionID: sid, Action: "permissionReply", Success: true,
+	}}}
 }
 
 // errorToSummary converts a single error into a manage.Summary for uniform handling.
@@ -1211,11 +1151,9 @@ func (sm *StateManager) buildView() (*ViewMsg, error) {
 	})
 
 	// 注入收藏数据：逐 session 标记 IsFavorite，并按 sm.favorites 插入顺序组装 Favorites 列表。
-	// 同一 RLock 段快照 sessionProcess（session→pid/tmux 映射），构建后在同一循环注入，
-	// 供 sidebar 跳转使用（已确认的合流方式：与收藏注入共用快照-注入模式）。
-	// 读取 favorites / favoritesSet / sessionProcess 使用 RLock 保护，与
-	// handleFavoriteAction / handleUnfavoriteAction / updateProcessInfo 的写锁互斥。
-	// 先快照收藏集合与进程映射以避免在整个构建过程中持锁，然后按快照注入。
+	// 读取 favorites / favoritesSet / serverOnline 使用 RLock 保护，与
+	// handleFavoriteAction / handleUnfavoriteAction 的写锁互斥。
+	// 先快照以避免在整个构建过程中持锁，然后按快照注入。
 	sm.mu.RLock()
 	favOrder := make([]string, len(sm.favorites))
 	copy(favOrder, sm.favorites)
@@ -1223,22 +1161,13 @@ func (sm *StateManager) buildView() (*ViewMsg, error) {
 	for k, v := range sm.favoritesSet {
 		favSet[k] = v
 	}
-	procSnap := make(map[string]*ProcessInfo, len(sm.sessionProcess))
-	for k, v := range sm.sessionProcess {
-		procSnap[k] = v
-	}
+	online := sm.serverOnline
 	sm.mu.RUnlock()
 
-	// 逐 session 注入 IsFavorite 标记与 pid/tmux 附着信息。
+	// 逐 session 注入 IsFavorite 标记。
 	for i := range result {
 		for j := range result[i].Sessions {
-			sid := result[i].Sessions[j].SessionID
-			result[i].Sessions[j].IsFavorite = favSet[sid]
-			if info, ok := procSnap[sid]; ok {
-				result[i].Sessions[j].PID = info.PID
-				result[i].Sessions[j].TMUXPane = info.TMUXPane
-				result[i].Sessions[j].TMUXSession = info.TMUXSession
-			}
+			result[i].Sessions[j].IsFavorite = favSet[result[i].Sessions[j].SessionID]
 		}
 	}
 
@@ -1251,7 +1180,7 @@ func (sm *StateManager) buildView() (*ViewMsg, error) {
 	}
 
 	// Global stats.
-	stats := ViewStats{}
+	stats := ViewStats{ServerOnline: online}
 	for _, s := range sessions {
 		stats.TotalSessions++
 		if s.TimeArchived == 0 {
@@ -1402,73 +1331,6 @@ func (sm *StateManager) getOrCreateState(id string) *SessionState {
 	return s
 }
 
-// updateProcessInfo records the OS/tmux context for a session and indexes it
-// by pid so it can be cleared when the source process disconnects. The caller
-// MUST hold sm.mu write lock.
-func (sm *StateManager) updateProcessInfo(sid string, pid int64, pane, session string, seen time.Time) {
-	if sid == "" || pid <= 0 {
-		return
-	}
-	if sm.sessionProcess == nil {
-		sm.sessionProcess = make(map[string]*ProcessInfo)
-	}
-	if sm.pidIndex == nil {
-		sm.pidIndex = make(map[int64]map[string]struct{})
-	}
-
-	// If the session previously reported a different pid, remove the old mapping.
-	if old, ok := sm.sessionProcess[sid]; ok && old.PID != pid {
-		if oldSet, ok := sm.pidIndex[old.PID]; ok {
-			delete(oldSet, sid)
-			if len(oldSet) == 0 {
-				delete(sm.pidIndex, old.PID)
-			}
-		}
-	}
-
-	info := &ProcessInfo{
-		PID:         pid,
-		TMUXPane:    pane,
-		TMUXSession: session,
-		LastSeenAt:  seen.UnixMilli(),
-	}
-	sm.sessionProcess[sid] = info
-
-	if sm.pidIndex[pid] == nil {
-		sm.pidIndex[pid] = make(map[string]struct{})
-	}
-	sm.pidIndex[pid][sid] = struct{}{}
-
-	// Keep the in-memory session state in sync.
-	if state, ok := sm.stateMap[sid]; ok {
-		state.ProcessInfo = info
-	}
-}
-
-// onDisconnect clears all session process mappings tied to a given pid. It is
-// called when an event-source connection closes.
-func (sm *StateManager) onDisconnect(pid int64) {
-	if pid <= 0 {
-		return
-	}
-	sm.mu.Lock()
-	defer sm.mu.Unlock()
-	if sm.pidIndex == nil {
-		return
-	}
-	sids, ok := sm.pidIndex[pid]
-	if !ok {
-		return
-	}
-	for sid := range sids {
-		if state, ok := sm.stateMap[sid]; ok {
-			state.ProcessInfo = nil
-		}
-		delete(sm.sessionProcess, sid)
-	}
-	delete(sm.pidIndex, pid)
-}
-
 // rawEvent mirrors the JSON wire format produced by the opencode forwarder.
 type rawEvent struct {
 	Type       string                 `json:"type"`
@@ -1476,76 +1338,154 @@ type rawEvent struct {
 	RawTop     map[string]interface{} `json:"-"`
 }
 
-// processEvent unmarshals a raw JSON byte slice and applies the resulting
-// state transition to stateMap. It tolerates both the documented
-// `properties.*` wrapper and flat top-level fields, because different opencode
-// versions emit slightly different shapes.
+// processEvent unmarshals a raw v2 SSE event (data 负载由 occlient 的
+// SubscribeEvents 送入 eventCh) and applies the state transition to
+// stateMap. 信封：{"id","created","type","location","data":{...}}；
+// 载荷字段在 data 内。无法解析的事件静默丢弃。
 func (sm *StateManager) processEvent(raw []byte) {
 	var top map[string]interface{}
 	if err := json.Unmarshal(raw, &top); err != nil {
 		return // silently drop malformed events
 	}
 	typeStr, _ := top["type"].(string)
-	var props map[string]interface{}
-	if p, ok := top["properties"].(map[string]interface{}); ok {
-		props = p
+	var data map[string]interface{}
+	if d, ok := top["data"].(map[string]interface{}); ok {
+		data = d
 	}
-	evt := rawEvent{Type: typeStr, Properties: props, RawTop: top}
+	evt := rawEvent{Type: typeStr, Properties: data, RawTop: top}
 
-	log.Printf("[daemon] received event type=%s raw=%s", evt.Type, string(raw))
+	log.Printf("[daemon] event type=%s", evt.Type)
 
 	switch evt.Type {
-	case "session.status":
-		sid := eventSID(evt)
-		if sid == "" {
-			return
-		}
-		statusType := eventStatusType(evt)
-		seen := time.Now()
-		sm.mu.Lock()
-		state := sm.getOrCreateState(sid)
-		state.Status = mapStatus(statusType)
-		state.Source = SourceEvent
-		state.LastEventAt = seen
-		if title := eventStr(evt, "title"); title != "" {
-			state.Title = title
-		}
-		if pid := eventStr(evt, "projectID"); pid != "" {
-			state.ProjectID = pid
-		}
-		state.Tombstone = false
-		sm.updateProcessInfo(sid, eventPID(evt), eventStr(evt, "tmuxPane"), eventStr(evt, "tmuxSession"), seen)
-		sm.mu.Unlock()
+	// ---- 执行生命周期（v2 的 busy/idle 主干）----
 
-	case "session.idle":
+	case "session.execution.started":
+		applyEventState(sm, evt, StatusBusy)
+
+	case "session.execution.succeeded":
+		// 执行成功结束：IDLE 并清错误；回合结束即定格影子库。
 		sid := eventSID(evt)
 		if sid == "" {
 			return
 		}
-		seen := time.Now()
 		sm.mu.Lock()
 		state := sm.getOrCreateState(sid)
 		state.Status = StatusIdle
 		state.Source = SourceEvent
-		state.LastEventAt = seen
+		state.LastEventAt = time.Now()
 		state.ErrorMsg = ""
 		state.Tombstone = false
-		sm.updateProcessInfo(sid, eventPID(evt), eventStr(evt, "tmuxPane"), eventStr(evt, "tmuxSession"), seen)
 		sm.mu.Unlock()
-		// 回合结束即定格：把刚完成的对话增量镜像进影子库。
 		go sm.shadowReconcileSessions([]string{sid})
+
+	case "session.execution.failed":
+		// 失败：ERROR 粘住（server 的 idle_outcome=failed 落库，
+		// 下一次 execution.started 解除）。
+		sid := eventSID(evt)
+		if sid == "" {
+			return
+		}
+		sm.mu.Lock()
+		state := sm.getOrCreateState(sid)
+		state.Status = StatusError
+		state.Source = SourceEvent
+		state.LastEventAt = time.Now()
+		state.ErrorMsg = eventStr(evt, "error")
+		state.Tombstone = false
+		sm.mu.Unlock()
+		go sm.shadowReconcileSessions([]string{sid})
+
+	case "session.execution.interrupted":
+		// 用户打断：不算错误，回 IDLE。
+		applyEventState(sm, evt, StatusIdle)
+
+	case "session.retry.scheduled":
+		applyEventState(sm, evt, StatusRetry)
+
+	// ---- 权限 / 提问（等待用户）----
+
+	case "permission.asked":
+		sid := eventSID(evt)
+		if sid == "" {
+			return
+		}
+		sm.mu.Lock()
+		state := sm.getOrCreateState(sid)
+		state.Status = StatusPermission
+		state.Source = SourceEvent
+		state.LastEventAt = time.Now()
+		state.PermRequestID = eventStr(evt, "id")
+		state.PermType = eventStr(evt, "action")
+		state.PermTitle = eventResources(evt)
+		state.Tombstone = false
+		sm.mu.Unlock()
+
+	case "permission.replied":
+		// 权限已确认（once/always/reject）后 agent 继续生成，先标 BUSY；
+		// 若实际转入空闲，后续 execution.succeeded 会修正。
+		sid := eventSID(evt)
+		if sid == "" {
+			return
+		}
+		sm.mu.Lock()
+		state := sm.getOrCreateState(sid)
+		state.Status = StatusBusy
+		state.Source = SourceEvent
+		state.LastEventAt = time.Now()
+		state.PermType = ""
+		state.PermTitle = ""
+		state.PermRequestID = ""
+		state.Tombstone = false
+		sm.mu.Unlock()
+
+	case "form.created":
+		// v2 的 question 工具（form）：agent 向用户提问并阻塞等待。与
+		// 权限确认同义复用 PERMISSION（UI 统一显示 🟡 ASK）。
+		// payload = {id: frm_…, sessionID, title, fields: [{key,type,title,options?}]}。
+		sid := eventSID(evt)
+		if sid == "" {
+			return
+		}
+		qID, qText, qOpts := eventFormQuestions(evt)
+		sm.mu.Lock()
+		state := sm.getOrCreateState(sid)
+		state.Status = StatusPermission
+		state.Source = SourceEvent
+		state.LastEventAt = time.Now()
+		state.QuestionID = qID
+		state.QuestionText = qText
+		state.QuestionOptions = qOpts
+		state.Tombstone = false
+		sm.mu.Unlock()
+
+	case "form.replied", "form.cancelled":
+		sid := eventSID(evt)
+		if sid == "" {
+			return
+		}
+		sm.mu.Lock()
+		state := sm.getOrCreateState(sid)
+		state.Status = StatusBusy
+		state.Source = SourceEvent
+		state.LastEventAt = time.Now()
+		state.QuestionID = ""
+		state.QuestionText = ""
+		state.QuestionOptions = nil
+		state.Tombstone = false
+		sm.mu.Unlock()
+
+	// ---- 会话元数据 ----
 
 	case "session.created":
 		sid := eventSID(evt)
 		if sid == "" {
 			return
 		}
-		seen := time.Now()
 		sm.mu.Lock()
 		state := sm.getOrCreateState(sid)
-		state.Status = StatusUnknown
+		state.Status = StatusIdle
 		state.Source = SourceEvent
-		state.LastEventAt = seen
+		state.LastEventAt = time.Now()
 		if title := eventStr(evt, "title"); title != "" {
 			state.Title = title
 		}
@@ -1553,7 +1493,6 @@ func (sm *StateManager) processEvent(raw []byte) {
 			state.ProjectID = pid
 		}
 		state.Tombstone = false
-		sm.updateProcessInfo(sid, eventPID(evt), eventStr(evt, "tmuxPane"), eventStr(evt, "tmuxSession"), seen)
 		sm.mu.Unlock()
 		// 新生即镜像：压缩"创建后、对账前被删"的抢救盲区。
 		go sm.shadowReconcileSessions([]string{sid})
@@ -1565,115 +1504,138 @@ func (sm *StateManager) processEvent(raw []byte) {
 		}
 		sm.mu.Lock()
 		delete(sm.stateMap, sid)
-		sm.removeFavorite(sid) // 实时剪枝：hook 活跃时被删除的 session 同步移出收藏
+		sm.removeFavorite(sid) // 实时剪枝：被删除的 session 同步移出收藏
 		sm.mu.Unlock()
 		go sm.saveState()
-		// 先尽力抢救（opencode 通常已删 DB，扑空无害），再标记删除时刻。
+		// 先尽力抢救（server 通常已删 DB，扑空无害），再标记删除时刻。
 		go func() {
 			sm.shadowReconcileSessions([]string{sid})
 			sm.shadowMarkDeleted([]string{sid})
 		}()
 
-	case "session.error":
+	case "session.renamed":
 		sid := eventSID(evt)
 		if sid == "" {
 			return
 		}
-		seen := time.Now()
 		sm.mu.Lock()
 		state := sm.getOrCreateState(sid)
-		state.Status = StatusError
-		state.Source = SourceEvent
-		state.LastEventAt = seen
-		state.ErrorMsg = eventStr(evt, "error")
+		if title := eventStr(evt, "title"); title != "" {
+			state.Title = title
+		}
 		state.Tombstone = false
-		sm.updateProcessInfo(sid, eventPID(evt), eventStr(evt, "tmuxPane"), eventStr(evt, "tmuxSession"), seen)
 		sm.mu.Unlock()
 
-	case "permission.updated", "permission.asked":
-		sid := eventSID(evt)
-		if sid == "" {
-			return
-		}
-		seen := time.Now()
-		sm.mu.Lock()
-		state := sm.getOrCreateState(sid)
-		state.Status = StatusPermission
-		state.Source = SourceEvent
-		state.LastEventAt = seen
-		state.PermType = eventStr(evt, "permission")
-		if state.PermType == "" {
-			state.PermType = eventStr(evt, "permType")
-		}
-		state.PermTitle = eventStr(evt, "permTitle")
-		state.Tombstone = false
-		sm.updateProcessInfo(sid, eventPID(evt), eventStr(evt, "tmuxPane"), eventStr(evt, "tmuxSession"), seen)
-		sm.mu.Unlock()
+	case "session.archived":
+		applyEventState(sm, evt, StatusArchived)
 
-	case "question.asked":
-		// opencode 的 question 工具：agent 向用户提问并阻塞等待回答。该等待态
-		// 不体现在 session.status（只有 idle/retry/busy 三种），只能靠本事件感知。
-		// 与权限确认同义复用 PERMISSION（UI 统一显示 🟡 ASK，等待用户处理）。
-		// 事件 payload = Request{id, sessionID, questions[], tool?}（opencode
-		// packages/schema/src/v1/question.ts）；questions 带完整问题文本与选项，
-		// 捕获进 Question* 字段供订阅者（away-notify）直接消费，旧订阅者忽略。
-		sid := eventSID(evt)
-		if sid == "" {
-			return
-		}
-		qID := eventStr(evt, "id")
-		qText, qOpts := eventQuestions(evt)
-		seen := time.Now()
-		sm.mu.Lock()
-		state := sm.getOrCreateState(sid)
-		state.Status = StatusPermission
-		state.Source = SourceEvent
-		state.LastEventAt = seen
-		state.QuestionID = qID
-		state.QuestionText = qText
-		state.QuestionOptions = qOpts
-		state.Tombstone = false
-		sm.updateProcessInfo(sid, eventPID(evt), eventStr(evt, "tmuxPane"), eventStr(evt, "tmuxSession"), seen)
-		sm.mu.Unlock()
+	case "session.unarchived":
+		applyEventState(sm, evt, StatusIdle)
 
-	case "permission.replied", "question.replied", "question.rejected":
-		// 权限已确认 / 提问已回答或被忽略后 agent 继续生成，先标记 BUSY；
-		// 若实际转入空闲，后续 session.idle 事件会修正。question 路径的
-		// PermType/PermTitle/Question* 清空操作是幂等无害的。
-		sid := eventSID(evt)
-		if sid == "" {
-			return
+	case "session.moved", "session.metadata.updated", "session.forked",
+		"session.usage.updated", "project.updated", "session.compaction.ended":
+		// 元数据 / 用量 / 压缩变化：状态不动，交给低频 DB 对账收敛
+		//（标题、费用、目录等都会经 ListSessions 刷新）。compaction 变化
+		// 额外触发该线影子库对账。
+		if evt.Type == "session.compaction.ended" {
+			if sid := eventSID(evt); sid != "" {
+				go sm.shadowReconcileSessions([]string{sid})
+			}
 		}
-		seen := time.Now()
-		sm.mu.Lock()
-		state := sm.getOrCreateState(sid)
-		state.Status = StatusBusy
-		state.Source = SourceEvent
-		state.LastEventAt = seen
-		state.PermType = ""
-		state.PermTitle = ""
-		state.QuestionID = ""
-		state.QuestionText = ""
-		state.QuestionOptions = nil
-		state.Tombstone = false
-		sm.updateProcessInfo(sid, eventPID(evt), eventStr(evt, "tmuxPane"), eventStr(evt, "tmuxSession"), seen)
-		sm.mu.Unlock()
-
-	case "session.compacted":
-		sid := eventSID(evt)
-		if sid == "" {
-			return
-		}
-		seen := time.Now()
-		sm.mu.Lock()
-		state := sm.getOrCreateState(sid)
-		state.Status = StatusBusy
-		state.Source = SourceEvent
-		state.LastEventAt = seen
-		state.Tombstone = false
-		sm.updateProcessInfo(sid, eventPID(evt), eventStr(evt, "tmuxPane"), eventStr(evt, "tmuxSession"), seen)
-		sm.mu.Unlock()
 	}
+}
+
+// eventResources 把 permission.asked 的 resources[] 拼成可读摘要
+// （如 "ls -la"、"edit src/main.go"）。资源缺失时回退 action 名。
+func eventResources(evt rawEvent) string {
+	var raw interface{}
+	if v, ok := evt.Properties["resources"]; ok {
+		raw = v
+	} else if v, ok := evt.RawTop["resources"]; ok {
+		raw = v
+	}
+	arr, ok := raw.([]interface{})
+	if !ok || len(arr) == 0 {
+		return eventStr(evt, "action")
+	}
+	parts := make([]string, 0, len(arr))
+	for _, r := range arr {
+		if s, ok := r.(string); ok && s != "" {
+			parts = append(parts, s)
+		}
+	}
+	if len(parts) == 0 {
+		return eventStr(evt, "action")
+	}
+	joined := strings.Join(parts, "; ")
+	if runes := []rune(joined); len(runes) > 200 {
+		joined = string(runes[:200]) + "…"
+	}
+	return joined
+}
+
+// eventFormQuestions 解析 form.created 的提问内容（payload = Form.Info：
+// {id, sessionID, title, fields[]}）。产出：
+//   - id：frm_… 锚点
+//   - text：form.title + 各字段标题（"选哪个：A / B"风格拼接）
+//   - options：select/multiselect 字段的选项 label 扁平列表
+//
+// 结构损坏时返回空值——状态仍置 PERMISSION（问了什么不知道，比假装没问强）。
+func eventFormQuestions(evt rawEvent) (string, string, []string) {
+	id := eventStr(evt, "id")
+	title := eventStr(evt, "title")
+	var fieldsRaw interface{}
+	if v, ok := evt.Properties["fields"]; ok {
+		fieldsRaw = v
+	} else if v, ok := evt.RawTop["fields"]; ok {
+		fieldsRaw = v
+	}
+	fields, _ := fieldsRaw.([]interface{})
+
+	var titles []string
+	var options []string
+	for _, f := range fields {
+		m, ok := f.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		if t, _ := m["title"].(string); t != "" {
+			titles = append(titles, t)
+		}
+		if opts, ok := m["options"].([]interface{}); ok {
+			for _, o := range opts {
+				if om, ok := o.(map[string]interface{}); ok {
+					if l, _ := om["label"].(string); l != "" {
+						options = append(options, l)
+					}
+				}
+			}
+		}
+	}
+	text := title
+	if len(titles) > 0 {
+		if text == "" {
+			text = strings.Join(titles, "；")
+		} else {
+			text = text + "：" + strings.Join(titles, "；")
+		}
+	}
+	return id, text, options
+}
+
+// applyEventState 是最简状态迁移：置 status、保来源与时间戳、清 tombstone。
+func applyEventState(sm *StateManager, evt rawEvent, status SessionStatus) {
+	sid := eventSID(evt)
+	if sid == "" {
+		return
+	}
+	sm.mu.Lock()
+	state := sm.getOrCreateState(sid)
+	state.Status = status
+	state.Source = SourceEvent
+	state.LastEventAt = time.Now()
+	state.Tombstone = false
+	sm.mu.Unlock()
 }
 
 // strProp extracts a string value from a property map, returning "" if the
@@ -1687,39 +1649,14 @@ func strProp(m map[string]interface{}, key string) string {
 	return s
 }
 
-// nestedStrProp extracts a string value from a nested object property, e.g.
-// status.type from {"status": {"type": "idle"}}. Returns "" if any part of
-// the path is missing or the leaf value is not a string.
-func nestedStrProp(m map[string]interface{}, outer, inner string) string {
-	v, ok := m[outer]
-	if !ok {
-		return ""
-	}
-	innerMap, ok := v.(map[string]interface{})
-	if !ok {
-		return ""
-	}
-	iv, ok := innerMap[inner]
-	if !ok {
-		return ""
-	}
-	s, _ := iv.(string)
-	return s
-}
-
-// eventSID extracts a session ID from an event, tolerating both the
-// `properties.sessionID` wrapper and top-level `sessionID` / `id` fields.
+// eventSID extracts a session ID from an event: v2 载荷的 data.sessionID，
+// 容忍顶层回落。注意不得回退到 id 字段——v2 的 permission.asked /
+// form.created 里 id 是请求锚点（per_…/frm_…）而非 sessionID。
 func eventSID(evt rawEvent) string {
 	if s := strProp(evt.Properties, "sessionID"); s != "" {
 		return s
 	}
-	if s := strProp(evt.Properties, "id"); s != "" {
-		return s
-	}
-	if s := strProp(evt.RawTop, "sessionID"); s != "" {
-		return s
-	}
-	return strProp(evt.RawTop, "id")
+	return strProp(evt.RawTop, "sessionID")
 }
 
 // eventStr extracts a string field from an event, preferring the properties
@@ -1729,139 +1666,6 @@ func eventStr(evt rawEvent, key string) string {
 		return s
 	}
 	return strProp(evt.RawTop, key)
-}
-
-// eventQuestions 解析 question.asked 事件的 questions 数组（properties 优先，
-// 顶层回落），产出扁平的文本与选项表示：
-//   - 单问：text = 问题原文；options = 各选项 label
-//   - 多问：text = "Q1: …；Q2: …"；options 每项 = "Q1[label1/label2]"
-//
-// 结构损坏或缺 questions 时返回空串/nil——状态仍会置为 PERMISSION（问了个
-// 什么不知道，比假装没问强）。不截断：数据层保真，展示端（通知文案）自裁。
-func eventQuestions(evt rawEvent) (string, []string) {
-	var raw interface{}
-	if v, ok := evt.Properties["questions"]; ok {
-		raw = v
-	} else if v, ok := evt.RawTop["questions"]; ok {
-		raw = v
-	}
-	arr, ok := raw.([]interface{})
-	if !ok || len(arr) == 0 {
-		return "", nil
-	}
-	multi := len(arr) > 1
-	var texts, options []string
-	for i, q := range arr {
-		m, ok := q.(map[string]interface{})
-		if !ok {
-			continue
-		}
-		qText, _ := m["question"].(string)
-		if qText == "" {
-			continue
-		}
-		if multi {
-			texts = append(texts, fmt.Sprintf("Q%d: %s", i+1, qText))
-		} else {
-			texts = append(texts, qText)
-		}
-		var labels []string
-		if opts, ok := m["options"].([]interface{}); ok {
-			for _, o := range opts {
-				if om, ok := o.(map[string]interface{}); ok {
-					if l, _ := om["label"].(string); l != "" {
-						labels = append(labels, l)
-					}
-				}
-			}
-		}
-		if len(labels) == 0 {
-			continue
-		}
-		if multi {
-			options = append(options, fmt.Sprintf("Q%d[%s]", i+1, strings.Join(labels, "/")))
-		} else {
-			options = append(options, labels...)
-		}
-	}
-	return strings.Join(texts, "；"), options
-}
-
-// eventStatusType extracts the status type from a session.status event,
-// accepting both {"status":{"type":"busy"}} and flat "busy" shapes.
-func eventStatusType(evt rawEvent) string {
-	if s := nestedStrProp(evt.Properties, "status", "type"); s != "" {
-		return s
-	}
-	if s := strProp(evt.Properties, "status"); s != "" {
-		return s
-	}
-	if s := nestedStrProp(evt.RawTop, "status", "type"); s != "" {
-		return s
-	}
-	return strProp(evt.RawTop, "status")
-}
-
-// eventPID extracts the process pid from an event, preferring the properties
-// wrapper and falling back to top-level fields. It tolerates numeric and
-// string representations.
-func eventPID(evt rawEvent) int64 {
-	var raw interface{}
-	if v, ok := evt.Properties["pid"]; ok {
-		raw = v
-	} else if v, ok := evt.RawTop["pid"]; ok {
-		raw = v
-	}
-	switch v := raw.(type) {
-	case float64:
-		return int64(v)
-	case int:
-		return int64(v)
-	case int64:
-		return v
-	case string:
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			return n
-		}
-	case json.Number:
-		if n, err := v.Int64(); err == nil {
-			return n
-		}
-	}
-	return 0
-}
-
-// parsePIDFromRaw extracts a pid from a raw JSON event line without fully
-// decoding the event. Used by handleConn to tag an event-source connection.
-func parsePIDFromRaw(raw []byte) int64 {
-	var top map[string]interface{}
-	if err := json.Unmarshal(raw, &top); err != nil {
-		return 0
-	}
-	var props map[string]interface{}
-	if p, ok := top["properties"].(map[string]interface{}); ok {
-		props = p
-	}
-	return eventPID(rawEvent{Properties: props, RawTop: top})
-}
-
-// mapStatus converts a status type string from the opencode event protocol
-// to a SessionStatus constant.
-func mapStatus(s string) SessionStatus {
-	switch s {
-	case "idle":
-		return StatusIdle
-	case "busy", "thinking":
-		return StatusBusy
-	case "permission":
-		return StatusPermission
-	case "retry":
-		return StatusRetry
-	case "error":
-		return StatusError
-	default:
-		return StatusUnknown
-	}
 }
 
 // syncFromDB reconciles stateMap with the current database contents.

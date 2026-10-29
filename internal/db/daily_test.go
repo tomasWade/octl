@@ -1,5 +1,5 @@
 // daily_test.go 覆盖时间窗口聚合查询：GetMessageActivity 的窗口边界、
-// GetSessionExcerpts 的角色定位与 SQL 层预截断。
+// GetSessionExcerpts 的角色定位与截断、GetUserSkeleton 的 v2 平铺文本。
 package db
 
 import (
@@ -7,10 +7,14 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
+
+	"github.com/tomasWade/octl/internal/dbtest"
 )
 
 func TestGetMessageActivity_Window(t *testing.T) {
-	d, dir := setupTestDB(t)
+	d, _ := setupTestDB(t)
 	defer d.Close()
 	// setupTestDB 固定数据：session-1 的 msg-1/msg-2 在 1700000001000/1700000002000，
 	// session-2 的 msg-3 在 1700000201000。
@@ -48,7 +52,29 @@ func TestGetMessageActivity_Window(t *testing.T) {
 			}
 		})
 	}
-	_ = dir
+}
+
+// TestGetMessageActivity_IdleMarkerExcluded：idle 标记不计入活动窗口。
+func TestGetMessageActivity_IdleMarkerExcluded(t *testing.T) {
+	d, dir := setupTestDB(t)
+	defer d.Close()
+
+	wdb := openWritable(t, dir)
+	defer wdb.Close()
+	dbtest.InsertMessage(t, wdb, dbtest.MsgSpec{
+		ID: "msg-idle", SessionID: "session-3", Type: "idle", Seq: 1,
+		CreatedMs: 1700000310000,
+	})
+
+	got, err := d.GetMessageActivity(1700000000000, 1700000400000)
+	if err != nil {
+		t.Fatalf("GetMessageActivity: %v", err)
+	}
+	for _, a := range got {
+		if a.SessionID == "session-3" {
+			t.Fatalf("idle marker counted as activity for session-3: %+v", a)
+		}
+	}
 }
 
 func TestGetSessionExcerpts_Roles(t *testing.T) {
@@ -117,26 +143,20 @@ func TestGetSessionExcerpts_WindowBounds(t *testing.T) {
 	}
 }
 
-func TestGetSessionExcerpts_PartTruncation(t *testing.T) {
-	d, _ := setupTestDB(t)
+// TestGetSessionExcerpts_Truncation：超长 assistant text 元素截断到
+// excerptPartLimit（rune 计数）；reasoning 元素不进摘录。
+func TestGetSessionExcerpts_Truncation(t *testing.T) {
+	d, dir := setupTestDB(t)
 	defer d.Close()
 
-	// 追加一条超长 assistant 消息，验证 SQL 层 substr 预截断到 excerptPartLimit。
-	wdb, err := d.NewWritable()
-	if err != nil {
-		t.Fatalf("NewWritable: %v", err)
-	}
+	wdb := openWritable(t, dir)
+	defer wdb.Close()
 	long := strings.Repeat("长", 5000)
-	if _, err := wdb.Exec(`INSERT INTO message (id, session_id, data, time_created)
-		VALUES ('msg-long', 'session-1', '{"role":"assistant"}', 1700000003000)`); err != nil {
-		t.Fatalf("insert message: %v", err)
-	}
-	if _, err := wdb.Exec(`INSERT INTO part (id, message_id, session_id, data, time_created)
-		VALUES ('part-long', 'msg-long', 'session-1', ?, 1700000003000)`,
-		`{"type":"text","text":"`+long+`"}`); err != nil {
-		t.Fatalf("insert part: %v", err)
-	}
-	wdb.Close()
+	dbtest.InsertMessage(t, wdb, dbtest.MsgSpec{
+		ID: "msg-long", SessionID: "session-1", Type: "assistant", Seq: 3,
+		Texts: []string{long}, Reasonings: []string{"思考片段"},
+		CreatedMs: 1700000003000, CompletedMs: 1700000003500,
+	})
 
 	_, last, err := d.GetSessionExcerpts("session-1", 0, 1700000010000)
 	if err != nil {
@@ -145,54 +165,55 @@ func TestGetSessionExcerpts_PartTruncation(t *testing.T) {
 	if got := len([]rune(last)); got != excerptPartLimit {
 		t.Errorf("part excerpt runes = %d, want %d", got, excerptPartLimit)
 	}
+	if strings.Contains(last, "思考片段") {
+		t.Error("reasoning must not leak into assistant excerpt")
+	}
 }
 
-// TestGetUserSkeleton 骨架查询：role 过滤、窗口边界（半开区间）、
-// 全史模式（from=0）、多 part 拼接、无 text part 消息跳过、单条截断。
-func TestGetUserSkeleton(t *testing.T) {
-	d, dir := setupTestDB(t)
-	defer d.Close()
-
-	// 基础固定数据：session-1 的 msg-1 是 user（part-1 文本）、msg-2 是
-	// assistant；session-2 的 msg-3 是 user。补充：多 part 用户消息、
-	// 无 text part 的用户消息、超长文本截断。
+// openWritable 以读写模式打开 setupTestDB 建立的库（测试补数据用）。
+func openWritable(t *testing.T, dir string) *sql.DB {
+	t.Helper()
 	wdb, err := sql.Open("sqlite", filepath.Join(dir, "test.db"))
 	if err != nil {
 		t.Fatalf("open writable: %v", err)
 	}
-	defer wdb.Close()
-	wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES
-		('msg-u2', 'session-1', '{"role": "user"}', 1700000003000),
-		('msg-u3', 'session-1', '{"role": "user"}', 1700000004000),
-		('msg-u4', 'session-1', '{"role": "user"}', 1700000005000)`)
-	wdb.Exec(`INSERT INTO part (id, message_id, session_id, data, time_created) VALUES
-		('part-a', 'msg-u2', 'session-1', '{"type": "text", "text": "第一段"}', 1700000003100),
-		('part-b', 'msg-u2', 'session-1', '{"type": "text", "text": "第二段"}', 1700000003200),
-		('part-c', 'msg-u3', 'session-1', '{"type": "tool", "text": "不该出现"}', 1700000004100),
-		('part-d', 'msg-u4', 'session-1', '{"type": "text", "text": "超长"}', 1700000005100),
-		('part-e', 'msg-u4', 'session-1', '{"type": "text", "text": "也超长"}', 1700000005200),
-		('part-f', 'msg-u4', 'session-1', '{"type": "text", "text": "还是超长"}', 1700000005300)`)
-	// 三个 2500 字 part 各被 SQL 层截到 1000，拼接 3000 超过 Go 层消息
-	// 上限（2000 rune）→ 截到 2000 + 省略号。
-	long := strings.Repeat("长", 2500)
-	wdb.Exec(`UPDATE part SET data = json_set(data, '$.text', ?) WHERE id IN ('part-d', 'part-e', 'part-f')`, long)
+	return wdb
+}
 
-	t.Run("role filter and multip part join", func(t *testing.T) {
+// TestGetUserSkeleton 骨架查询：窗口边界（半开区间）、全史模式（from=0）、
+// v2 user 平铺文本的 SQL 预截断、空文本消息跳过。
+func TestGetUserSkeleton(t *testing.T) {
+	d, dir := setupTestDB(t)
+	defer d.Close()
+
+	// 基础固定数据：session-1 的 msg-1 是 user（"Hello, write some code"）、
+	// msg-2 是 assistant；session-2 的 msg-3 是 user。补充：空文本用户消息
+	//（跳过）、超长文本截断。
+	wdb := openWritable(t, dir)
+	defer wdb.Close()
+	dbtest.InsertMessage(t, wdb, dbtest.MsgSpec{
+		ID: "msg-u3", SessionID: "session-1", Type: "user", Seq: 3,
+		Texts: []string{""}, CreatedMs: 1700000004000,
+	})
+	long := strings.Repeat("长", 2500)
+	dbtest.InsertMessage(t, wdb, dbtest.MsgSpec{
+		ID: "msg-u4", SessionID: "session-1", Type: "user", Seq: 4,
+		Texts: []string{long}, CreatedMs: 1700000005000,
+	})
+
+	t.Run("role filter and truncation", func(t *testing.T) {
 		got, err := d.GetUserSkeleton("session-1", 0, 1700000007000)
 		if err != nil {
 			t.Fatalf("GetUserSkeleton: %v", err)
 		}
-		if len(got) != 3 {
-			t.Fatalf("got %d entries, want 3（msg-1, msg-u2, msg-u4）: %+v", len(got), got)
+		if len(got) != 2 {
+			t.Fatalf("got %d entries, want 2（msg-1, msg-u4；msg-u3 空文本跳过）: %+v", len(got), got)
 		}
 		if got[0].Text != "Hello, write some code" {
 			t.Errorf("first entry = %q", got[0].Text)
 		}
-		if got[1].Text != "第一段\n第二段" {
-			t.Errorf("multip part join = %q", got[1].Text)
-		}
-		if r := []rune(got[2].Text); len(r) != 2001 {
-			t.Errorf("go truncation: %d runes, want 2001（2000+…）", len(r))
+		if r := []rune(got[1].Text); len(r) != skeletonPartLimit {
+			t.Errorf("sql truncation: %d runes, want %d", len(r), skeletonPartLimit)
 		}
 	})
 
@@ -201,9 +222,9 @@ func TestGetUserSkeleton(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GetUserSkeleton: %v", err)
 		}
-		// [1700000001000, 1700000004000)：msg-1、msg-u2；msg-u3 恰在 to 上被排。
-		if len(got) != 2 {
-			t.Fatalf("got %d, want 2: %+v", len(got), got)
+		// [1700000001000, 1700000004000)：只有 msg-1；msg-u3 恰在 to 上被排。
+		if len(got) != 1 {
+			t.Fatalf("got %d, want 1: %+v", len(got), got)
 		}
 	})
 

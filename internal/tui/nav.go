@@ -12,8 +12,6 @@ const (
 	DashboardView ViewType = iota
 	// FavoritesView 用于显示收藏的 session 列表。
 	FavoritesView
-	// StatsView 用于显示全局用量统计信息。
-	StatsView
 	// HelpView 显示操作指南与图标含义。
 	HelpView
 	// viewCount 是用于循环的内部哨兵值。
@@ -31,7 +29,6 @@ type NavItem struct {
 var NavItems = []NavItem{
 	{Icon: "📋", Label: "Manage", ViewType: DashboardView},
 	{Icon: "⭐", Label: "Favorites", ViewType: FavoritesView},
-	{Icon: "📊", Label: "Stats", ViewType: StatsView},
 	{Icon: "❓", Label: "Help", ViewType: HelpView},
 }
 

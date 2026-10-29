@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/tomasWade/octl/internal/db"
+	"github.com/tomasWade/octl/internal/dbtest"
 	"github.com/tomasWade/octl/internal/manage"
 	"github.com/tomasWade/octl/internal/types"
 )
@@ -20,11 +22,11 @@ import (
 // Helpers
 // ---------------------------------------------------------------------------
 
-// marshalEvent creates raw JSON bytes from a rawEvent struct for feeding into
-// processEvent.  Testing in the same package gives us access to rawEvent.
+// marshalEvent 构造 v2 SSE 事件信封（{"type","data":{...}}）供 processEvent
+// 直灌——与 occlient.SubscribeEvents 送达 eventCh 的负载同构。
 func marshalEvent(t *testing.T, typ string, props map[string]interface{}) []byte {
 	t.Helper()
-	evt := rawEvent{Type: typ, Properties: props}
+	evt := map[string]interface{}{"type": typ, "data": props}
 	data, err := json.Marshal(evt)
 	if err != nil {
 		t.Fatalf("marshal event: %v", err)
@@ -34,62 +36,6 @@ func marshalEvent(t *testing.T, typ string, props map[string]interface{}) []byte
 
 // daemonTestSchema 是测试夹具用的 opencode 库表结构子集（与真实库对齐到
 // octl 读取所需的列；message.time_updated 供影子库水位查询使用）。
-const daemonTestSchema = `
-	CREATE TABLE IF NOT EXISTS project (
-		id TEXT PRIMARY KEY,
-		worktree TEXT,
-		vcs TEXT,
-		name TEXT,
-		time_created INTEGER,
-		time_updated INTEGER
-	);
-	CREATE TABLE IF NOT EXISTS session (
-		id TEXT PRIMARY KEY,
-		project_id TEXT,
-		parent_id TEXT,
-		slug TEXT,
-		directory TEXT,
-		title TEXT,
-		version TEXT,
-		agent TEXT,
-		model TEXT,
-		cost REAL DEFAULT 0,
-		tokens_input INTEGER DEFAULT 0,
-		tokens_output INTEGER DEFAULT 0,
-		tokens_reasoning INTEGER DEFAULT 0,
-		tokens_cache_read INTEGER DEFAULT 0,
-		tokens_cache_write INTEGER DEFAULT 0,
-		time_created INTEGER,
-		time_updated INTEGER,
-		time_compacting INTEGER DEFAULT 0,
-		time_archived INTEGER,
-		path TEXT,
-		workspace_id TEXT,
-		summary_additions INTEGER DEFAULT 0,
-		summary_deletions INTEGER DEFAULT 0,
-		summary_files INTEGER DEFAULT 0,
-		summary_diffs TEXT DEFAULT ''
-	);
-	CREATE TABLE IF NOT EXISTS message (
-		id TEXT PRIMARY KEY,
-		session_id TEXT,
-		data TEXT,
-		time_created INTEGER,
-		time_updated INTEGER,
-		FOREIGN KEY (session_id) REFERENCES session(id)
-	);
-	CREATE TABLE IF NOT EXISTS part (
-		id TEXT PRIMARY KEY,
-		message_id TEXT,
-		session_id TEXT,
-		data TEXT,
-		time_created INTEGER,
-		time_updated INTEGER,
-		FOREIGN KEY (message_id) REFERENCES message(id),
-		FOREIGN KEY (session_id) REFERENCES session(id)
-	);
-	`
-
 // setupDBWithData creates a temporary SQLite database, applies the schema,
 // invokes seedFn to insert data, then opens a read-only db.DB on the same
 // file.  The caller owns the returned *db.DB and must close it.
@@ -103,7 +49,7 @@ func setupDBWithData(t *testing.T, seedFn func(wdb *sql.DB)) *db.DB {
 		t.Fatalf("open write DB: %v", err)
 	}
 
-	if _, err := wdb.Exec(daemonTestSchema); err != nil {
+	if _, err := wdb.Exec(dbtest.Schema); err != nil {
 		wdb.Close()
 		t.Fatalf("create schema: %v", err)
 	}
@@ -124,873 +70,309 @@ func setupDBWithData(t *testing.T, seedFn func(wdb *sql.DB)) *db.DB {
 // processEvent: session.status  (requirement 1)
 // ---------------------------------------------------------------------------
 
-func TestProcessEvent_session_status_updatesStatus(t *testing.T) {
+// TestProcessEvent_execution_started 表驱动：v2 事件 → 状态迁移。
+func TestProcessEvent_execution_lifecycle(t *testing.T) {
 	tests := []struct {
-		name       string
-		statusType string
-		want       SessionStatus
+		name    string
+		event   string
+		data    map[string]interface{}
+		want    SessionStatus
+		wantErr string
 	}{
-		{name: "busy", statusType: "busy", want: StatusBusy},
-		{name: "idle", statusType: "idle", want: StatusIdle},
-		{name: "retry", statusType: "retry", want: StatusRetry},
-		{name: "thinking maps to BUSY", statusType: "thinking", want: StatusBusy},
-		{name: "permission", statusType: "permission", want: StatusPermission},
-		{name: "error", statusType: "error", want: StatusError},
-		{name: "unknown status falls back to UNKNOWN", statusType: "garbage", want: StatusUnknown},
+		{name: "execution.started → BUSY", event: "session.execution.started",
+			data: map[string]interface{}{"sessionID": "s1"}, want: StatusBusy},
+		{name: "execution.succeeded → IDLE", event: "session.execution.succeeded",
+			data: map[string]interface{}{"sessionID": "s1"}, want: StatusIdle},
+		{name: "execution.failed → ERROR", event: "session.execution.failed",
+			data: map[string]interface{}{"sessionID": "s1", "error": "boom"}, want: StatusError, wantErr: "boom"},
+		{name: "execution.interrupted → IDLE", event: "session.execution.interrupted",
+			data: map[string]interface{}{"sessionID": "s1"}, want: StatusIdle},
+		{name: "session.retry.scheduled → RETRY", event: "session.retry.scheduled",
+			data: map[string]interface{}{"sessionID": "s1"}, want: StatusRetry},
+		{name: "session.archived → ARCHIVED", event: "session.archived",
+			data: map[string]interface{}{"sessionID": "s1"}, want: StatusArchived},
+		{name: "session.unarchived → IDLE", event: "session.unarchived",
+			data: map[string]interface{}{"sessionID": "s1"}, want: StatusIdle},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sm := &StateManager{stateMap: make(map[string]*SessionState)}
-			evt := marshalEvent(t, "session.status", map[string]interface{}{
-				"sessionID": "s1",
-				"status":    map[string]interface{}{"type": tt.statusType},
-				"title":     "My Session",
-				"projectID": "proj-1",
-			})
-			sm.processEvent(evt)
-
+			sm.processEvent(marshalEvent(t, tt.event, tt.data))
 			sm.mu.RLock()
-			state, ok := sm.stateMap["s1"]
-			sm.mu.RUnlock()
-			if !ok {
-				t.Fatal("expected session s1 to exist in stateMap")
+			defer sm.mu.RUnlock()
+			st := sm.stateMap["s1"]
+			if st == nil {
+				t.Fatal("stateMap missing s1")
 			}
-			if state.Status != tt.want {
-				t.Errorf("Status = %q, want %q", state.Status, tt.want)
+			if st.Status != tt.want {
+				t.Errorf("Status = %q, want %q", st.Status, tt.want)
 			}
-			if state.Source != SourceEvent {
-				t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
+			if st.Source != SourceEvent {
+				t.Errorf("Source = %q, want EVENT", st.Source)
 			}
-			if state.LastEventAt.IsZero() {
-				t.Error("LastEventAt should be set to a non-zero time")
-			}
-			if state.Title != "My Session" {
-				t.Errorf("Title = %q, want %q", state.Title, "My Session")
-			}
-			if state.ProjectID != "proj-1" {
-				t.Errorf("ProjectID = %q, want %q", state.ProjectID, "proj-1")
-			}
-			if state.Tombstone {
-				t.Error("Tombstone should be false after event")
+			if tt.wantErr != "" && st.ErrorMsg != tt.wantErr {
+				t.Errorf("ErrorMsg = %q, want %q", st.ErrorMsg, tt.wantErr)
 			}
 		})
 	}
 }
 
-func TestProcessEvent_session_status_emptySessionID_ignored(t *testing.T) {
+// TestProcessEvent_succeeded_clearsError：IDLE 迁移清空 ErrorMsg。
+func TestProcessEvent_succeeded_clearsError(t *testing.T) {
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "session.status", map[string]interface{}{
-		"sessionID": "",
-		"status":    map[string]interface{}{"type": "busy"},
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected empty stateMap, got %d entries", n)
-	}
-}
-
-func TestProcessEvent_session_status_missingSessionID_ignored(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "session.status", map[string]interface{}{
-		"status": map[string]interface{}{"type": "busy"},
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected empty stateMap, got %d entries", n)
-	}
-}
-
-func TestProcessEvent_session_status_emptyTitleDoesNotOverwrite(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{
-		SessionID: "s1",
-		Title:     "Original Title",
-		ProjectID: "original-proj",
-	}
-	sm.mu.Unlock()
-
-	// Event with no title/projectID — existing values are preserved.
-	evt := marshalEvent(t, "session.status", map[string]interface{}{
+	sm.processEvent(marshalEvent(t, "session.execution.failed", map[string]interface{}{
+		"sessionID": "s1", "error": "first failure",
+	}))
+	sm.processEvent(marshalEvent(t, "session.execution.succeeded", map[string]interface{}{
 		"sessionID": "s1",
-		"status":    map[string]interface{}{"type": "idle"},
-	})
-	sm.processEvent(evt)
-
+	}))
 	sm.mu.RLock()
-	state := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if state.Title != "Original Title" {
-		t.Errorf("Title should remain %q, got %q", "Original Title", state.Title)
-	}
-	if state.ProjectID != "original-proj" {
-		t.Errorf("ProjectID should remain %q, got %q", "original-proj", state.ProjectID)
+	defer sm.mu.RUnlock()
+	st := sm.stateMap["s1"]
+	if st.Status != StatusIdle || st.ErrorMsg != "" {
+		t.Errorf("after success: %+v, want IDLE with empty ErrorMsg", st)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// processEvent: session.idle  (requirement 2)
-// ---------------------------------------------------------------------------
+// TestProcessEvent_emptySessionID_ignored：空/缺失 sessionID 的事件一律丢弃。
+func TestProcessEvent_emptySessionID_ignored(t *testing.T) {
+	events := []string{
+		"session.execution.started",
+		"session.execution.succeeded",
+		"session.execution.failed",
+		"session.execution.interrupted",
+		"session.retry.scheduled",
+		"session.created",
+		"session.deleted",
+		"session.renamed",
+		"session.archived",
+		"session.unarchived",
+		"permission.asked",
+		"permission.replied",
+		"form.created",
+		"form.replied",
+		"form.cancelled",
+	}
+	for _, evt := range events {
+		for _, props := range []map[string]interface{}{
+			{},
+			{"sessionID": ""},
+			{"id": "per_1"}, // permission.asked 的 id 不等于 sessionID
+		} {
+			sm := &StateManager{stateMap: make(map[string]*SessionState)}
+			sm.processEvent(marshalEvent(t, evt, props))
+			if len(sm.stateMap) != 0 {
+				t.Errorf("%s with %v created state: %v", evt, props, sm.stateMap)
+			}
+		}
+	}
+}
 
-func TestProcessEvent_session_idle_setsStatusToIdle(t *testing.T) {
+// TestProcessEvent_session_created：建条目（IDLE）、带 title/projectID、
+// 空字段不覆盖既有值。
+func TestProcessEvent_session_created(t *testing.T) {
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	// Pre-populate with a session in ERROR state to verify idle clears it.
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{
-		SessionID: "s1",
-		Status:    StatusError,
-		Source:    SourceEvent,
-		ErrorMsg:  "something went wrong",
-		Tombstone: true,
-	}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "session.idle", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
+	sm.processEvent(marshalEvent(t, "session.created", map[string]interface{}{
+		"sessionID": "new-1",
+		"title":     "Fresh",
+		"projectID": "proj-1",
+	}))
 	sm.mu.RLock()
-	state, ok := sm.stateMap["s1"]
+	st := sm.stateMap["new-1"]
 	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session s1 to exist")
+	if st == nil || st.Status != StatusIdle {
+		t.Fatalf("created state = %+v, want IDLE", st)
 	}
-	if state.Status != StatusIdle {
-		t.Errorf("Status = %q, want %q", state.Status, StatusIdle)
+	if st.Title != "Fresh" || st.ProjectID != "proj-1" {
+		t.Errorf("title/project = %q/%q", st.Title, st.ProjectID)
 	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
-	}
-	if state.LastEventAt.IsZero() {
-		t.Error("LastEventAt should be set")
-	}
-	if state.ErrorMsg != "" {
-		t.Errorf("ErrorMsg should be cleared, got %q", state.ErrorMsg)
-	}
-	if state.Tombstone {
-		t.Error("Tombstone should be false after idle event")
+
+	// 空 title/projectID 不得覆盖。
+	sm.processEvent(marshalEvent(t, "session.created", map[string]interface{}{
+		"sessionID": "new-1",
+	}))
+	sm.mu.RLock()
+	st = sm.stateMap["new-1"]
+	sm.mu.RUnlock()
+	if st.Title != "Fresh" || st.ProjectID != "proj-1" {
+		t.Errorf("empty fields overwrote: %q/%q", st.Title, st.ProjectID)
 	}
 }
 
-func TestProcessEvent_session_idle_createsNewEntry(t *testing.T) {
+// TestProcessEvent_session_deleted：删除条目 + 不存在时 no-op。
+func TestProcessEvent_session_deleted(t *testing.T) {
+	sm := &StateManager{stateMap: map[string]*SessionState{
+		"gone": {SessionID: "gone", Status: StatusBusy},
+	}}
+	sm.processEvent(marshalEvent(t, "session.deleted", map[string]interface{}{
+		"sessionID": "gone",
+	}))
+	if _, ok := sm.stateMap["gone"]; ok {
+		t.Error("deleted session still in stateMap")
+	}
+
+	// 不存在的删除是 no-op。
+	sm.processEvent(marshalEvent(t, "session.deleted", map[string]interface{}{
+		"sessionID": "never-existed",
+	}))
+}
+
+// TestProcessEvent_session_renamed：标题更新，不改状态。
+func TestProcessEvent_session_renamed(t *testing.T) {
+	sm := &StateManager{stateMap: map[string]*SessionState{
+		"r1": {SessionID: "r1", Status: StatusBusy, Title: "old"},
+	}}
+	sm.processEvent(marshalEvent(t, "session.renamed", map[string]interface{}{
+		"sessionID": "r1",
+		"title":     "new title",
+	}))
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	st := sm.stateMap["r1"]
+	if st.Title != "new title" {
+		t.Errorf("Title = %q, want new title", st.Title)
+	}
+	if st.Status != StatusBusy {
+		t.Errorf("renamed must not change status, got %q", st.Status)
+	}
+}
+
+// TestProcessEvent_permission_asked：PERMISSION 态 + v2 载荷字段。
+func TestProcessEvent_permission_asked(t *testing.T) {
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "session.idle", map[string]interface{}{
-		"sessionID": "new-session",
-	})
-	sm.processEvent(evt)
-
+	sm.processEvent(marshalEvent(t, "permission.asked", map[string]interface{}{
+		"id":        "per_abc",
+		"sessionID": "p1",
+		"action":    "shell",
+		"resources": []string{"npm test"},
+	}))
 	sm.mu.RLock()
-	state, ok := sm.stateMap["new-session"]
-	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session new-session to be created")
+	defer sm.mu.RUnlock()
+	st := sm.stateMap["p1"]
+	if st == nil || st.Status != StatusPermission {
+		t.Fatalf("state = %+v, want PERMISSION", st)
 	}
-	if state.Status != StatusIdle {
-		t.Errorf("Status = %q, want %q", state.Status, StatusIdle)
+	if st.PermRequestID != "per_abc" || st.PermType != "shell" || st.PermTitle != "npm test" {
+		t.Errorf("perm fields = %q/%q/%q", st.PermRequestID, st.PermType, st.PermTitle)
 	}
 }
 
-func TestProcessEvent_session_idle_emptySessionID_ignored(t *testing.T) {
+// TestProcessEvent_permission_replied：回 BUSY 且清权限字段；对未知线也建条目。
+func TestProcessEvent_permission_replied(t *testing.T) {
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "session.idle", map[string]interface{}{
-		"sessionID": "",
-	})
-	sm.processEvent(evt)
-
+	sm.processEvent(marshalEvent(t, "permission.asked", map[string]interface{}{
+		"id":        "per_abc",
+		"sessionID": "p1",
+		"action":    "edit",
+		"resources": []string{"main.go"},
+	}))
+	sm.processEvent(marshalEvent(t, "permission.replied", map[string]interface{}{
+		"sessionID": "p1",
+		"requestID": "per_abc",
+		"reply":     "once",
+	}))
 	sm.mu.RLock()
-	n := len(sm.stateMap)
+	st := sm.stateMap["p1"]
 	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected empty stateMap, got %d entries", n)
+	if st.Status != StatusBusy {
+		t.Errorf("Status = %q, want BUSY", st.Status)
+	}
+	if st.PermType != "" || st.PermTitle != "" || st.PermRequestID != "" {
+		t.Errorf("permission fields not cleared: %+v", st)
+	}
+
+	// 未知线的 replied 也建条目（与事件流语义一致）。
+	sm.processEvent(marshalEvent(t, "permission.replied", map[string]interface{}{
+		"sessionID": "p2",
+	}))
+	sm.mu.RLock()
+	st2 := sm.stateMap["p2"]
+	sm.mu.RUnlock()
+	if st2 == nil || st2.Status != StatusBusy {
+		t.Errorf("replied for unknown session = %+v, want BUSY entry", st2)
 	}
 }
 
-// ---------------------------------------------------------------------------
-// processEvent: session.created  (requirement 3)
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_session_created_createsNewEntry(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	evt := marshalEvent(t, "session.created", map[string]interface{}{
-		"sessionID": "s1",
-		"title":     "New Session",
-		"projectID": "proj-x",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state, ok := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session s1 to be created")
-	}
-	if state.Status != StatusUnknown {
-		t.Errorf("Status = %q, want %q", state.Status, StatusUnknown)
-	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
-	}
-	if state.LastEventAt.IsZero() {
-		t.Error("LastEventAt should be set")
-	}
-	if state.Title != "New Session" {
-		t.Errorf("Title = %q, want %q", state.Title, "New Session")
-	}
-	if state.ProjectID != "proj-x" {
-		t.Errorf("ProjectID = %q, want %q", state.ProjectID, "proj-x")
-	}
-	if state.Tombstone {
-		t.Error("Tombstone should be false")
+// TestProcessEvent_metadataEvents_noStatusChange：usage/moved/forked 等
+// 元数据事件不改状态、不建条目（交给 DB 对账）。
+func TestProcessEvent_metadataEvents_noStatusChange(t *testing.T) {
+	for _, evt := range []string{
+		"session.usage.updated",
+		"session.moved",
+		"session.forked",
+		"session.metadata.updated",
+		"project.updated",
+		"session.permissions",
+	} {
+		sm := &StateManager{stateMap: make(map[string]*SessionState)}
+		sm.processEvent(marshalEvent(t, evt, map[string]interface{}{"sessionID": "m1"}))
+		if len(sm.stateMap) != 0 {
+			t.Errorf("%s created state unexpectedly: %v", evt, sm.stateMap)
+		}
 	}
 }
 
-func TestProcessEvent_session_created_updatesExistingEntry(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	// Pre-populate with a busy session.
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{
-		SessionID: "s1",
-		Status:    StatusBusy,
-		Source:    SourceDB,
-	}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "session.created", map[string]interface{}{
-		"sessionID": "s1",
-		"title":     "Recreated",
-		"projectID": "proj-y",
-	})
-	sm.processEvent(evt)
-
+// TestProcessEvent_compactionEnded_noStatusChange：compaction.ended 不改
+// 状态（消息变化经 DB 对账收敛）。
+func TestProcessEvent_compactionEnded_noStatusChange(t *testing.T) {
+	sm := &StateManager{stateMap: map[string]*SessionState{
+		"c1": {SessionID: "c1", Status: StatusIdle},
+	}}
+	sm.processEvent(marshalEvent(t, "session.compaction.ended", map[string]interface{}{
+		"sessionID": "c1",
+	}))
 	sm.mu.RLock()
-	state := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if state.Status != StatusUnknown {
-		t.Errorf("Status should be reset to UNKNOWN on created event, got %q", state.Status)
-	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source should be EVENT, got %q", state.Source)
-	}
-	if state.Title != "Recreated" {
-		t.Errorf("Title = %q, want %q", state.Title, "Recreated")
-	}
-	if state.ProjectID != "proj-y" {
-		t.Errorf("ProjectID = %q, want %q", state.ProjectID, "proj-y")
+	defer sm.mu.RUnlock()
+	if st := sm.stateMap["c1"]; st.Status != StatusIdle {
+		t.Errorf("compaction.ended changed status to %q", st.Status)
 	}
 }
-
-func TestProcessEvent_session_created_emptySessionID_ignored(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "session.created", map[string]interface{}{
-		"sessionID": "",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected empty stateMap, got %d entries", n)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// processEvent: session.deleted  (requirement 4)
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_session_deleted_removesEntry(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{SessionID: "s1", Status: StatusBusy}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "session.deleted", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	_, ok := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if ok {
-		t.Error("session s1 should have been removed from stateMap")
-	}
-}
-
-func TestProcessEvent_session_deleted_nonExistentIsNoop(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "session.deleted", map[string]interface{}{
-		"sessionID": "ghost",
-	})
-	sm.processEvent(evt) // Should not panic.
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected 0 entries, got %d", n)
-	}
-}
-
-func TestProcessEvent_session_deleted_emptySessionID_ignored(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{SessionID: "s1"}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "session.deleted", map[string]interface{}{
-		"sessionID": "",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	_, s1ok := sm.stateMap["s1"]
-	_, emptyOk := sm.stateMap[""]
-	sm.mu.RUnlock()
-	if !s1ok {
-		t.Error("session s1 should still exist")
-	}
-	if emptyOk {
-		t.Error("should not create entry with empty sessionID")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// processEvent: session.error  (requirement 5)
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_session_error_setsStatusAndMessage(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	evt := marshalEvent(t, "session.error", map[string]interface{}{
-		"sessionID": "s1",
-		"error":     "connection timeout",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state, ok := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session s1 to exist")
-	}
-	if state.Status != StatusError {
-		t.Errorf("Status = %q, want %q", state.Status, StatusError)
-	}
-	if state.ErrorMsg != "connection timeout" {
-		t.Errorf("ErrorMsg = %q, want %q", state.ErrorMsg, "connection timeout")
-	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
-	}
-	if state.LastEventAt.IsZero() {
-		t.Error("LastEventAt should be set")
-	}
-	if state.Tombstone {
-		t.Error("Tombstone should be false")
-	}
-}
-
-func TestProcessEvent_session_error_emptyError(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	// Pre-populate with an earlier error to verify overwrite.
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{
-		SessionID: "s1",
-		Status:    StatusBusy,
-		ErrorMsg:  "old error",
-	}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "session.error", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if state.Status != StatusError {
-		t.Errorf("Status = %q, want %q", state.Status, StatusError)
-	}
-	if state.ErrorMsg != "" {
-		t.Errorf("ErrorMsg should be empty, got %q", state.ErrorMsg)
-	}
-}
-
-func TestProcessEvent_session_error_emptySessionID_ignored(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "session.error", map[string]interface{}{
-		"sessionID": "",
-		"error":     "oops",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected empty stateMap, got %d entries", n)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// processEvent: permission.updated  (requirement 6)
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_permission_updated_setsStatusAndPermInfo(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	evt := marshalEvent(t, "permission.updated", map[string]interface{}{
-		"sessionID": "s1",
-		"permType":  "bash",
-		"permTitle": "Run bash: npm test",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state, ok := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session s1 to exist")
-	}
-	if state.Status != StatusPermission {
-		t.Errorf("Status = %q, want %q", state.Status, StatusPermission)
-	}
-	if state.PermType != "bash" {
-		t.Errorf("PermType = %q, want %q", state.PermType, "bash")
-	}
-	if state.PermTitle != "Run bash: npm test" {
-		t.Errorf("PermTitle = %q, want %q", state.PermTitle, "Run bash: npm test")
-	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
-	}
-	if state.LastEventAt.IsZero() {
-		t.Error("LastEventAt should be set")
-	}
-	if state.Tombstone {
-		t.Error("Tombstone should be false")
-	}
-}
-
-func TestProcessEvent_permission_updated_emptyPermFields(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	evt := marshalEvent(t, "permission.updated", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if state.Status != StatusPermission {
-		t.Errorf("Status = %q, want %q", state.Status, StatusPermission)
-	}
-	if state.PermType != "" {
-		t.Errorf("PermType should be empty, got %q", state.PermType)
-	}
-	if state.PermTitle != "" {
-		t.Errorf("PermTitle should be empty, got %q", state.PermTitle)
-	}
-}
-
-func TestProcessEvent_permission_updated_emptySessionID_ignored(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "permission.updated", map[string]interface{}{
-		"sessionID": "",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected empty stateMap, got %d entries", n)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// processEvent: permission.replied  (requirement 7)
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_permission_replied_clearsPermAndSetsBusy(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	// Pre-populate with a session awaiting permission.
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{
-		SessionID: "s1",
-		Status:    StatusPermission,
-		Source:    SourceEvent,
-		PermType:  "file_write",
-		PermTitle: "Write to /etc/config",
-	}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "permission.replied", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state, ok := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session s1 to exist")
-	}
-	if state.Status != StatusBusy {
-		t.Errorf("Status = %q, want %q", state.Status, StatusBusy)
-	}
-	if state.PermType != "" {
-		t.Errorf("PermType should be cleared, got %q", state.PermType)
-	}
-	if state.PermTitle != "" {
-		t.Errorf("PermTitle should be cleared, got %q", state.PermTitle)
-	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
-	}
-	if state.LastEventAt.IsZero() {
-		t.Error("LastEventAt should be set")
-	}
-	if state.Tombstone {
-		t.Error("Tombstone should be false")
-	}
-}
-
-func TestProcessEvent_permission_replied_createsNewEntry(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "permission.replied", map[string]interface{}{
-		"sessionID": "new-session",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state, ok := sm.stateMap["new-session"]
-	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session to be created")
-	}
-	if state.Status != StatusBusy {
-		t.Errorf("Status = %q, want %q", state.Status, StatusBusy)
-	}
-	if state.PermType != "" {
-		t.Errorf("PermType should be empty, got %q", state.PermType)
-	}
-	if state.PermTitle != "" {
-		t.Errorf("PermTitle should be empty, got %q", state.PermTitle)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// processEvent: question.*（opencode 的 question 工具，与权限确认同义复用 PERMISSION）
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_question_asked_setsPermission(t *testing.T) {
-	// question.asked 是提问等待态的唯一信号源（session.status 只有
-	// idle/retry/busy），必须映射为 PERMISSION（UI 统一显示 🟡 ASK）。
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-
-	evt := marshalEvent(t, "question.asked", map[string]interface{}{
-		"sessionID": "s1",
-		"id":        "que_abc123",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state, ok := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session s1 to exist")
-	}
-	if state.Status != StatusPermission {
-		t.Errorf("Status = %q, want %q (question.asked → PERMISSION)", state.Status, StatusPermission)
-	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
-	}
-	if state.LastEventAt.IsZero() {
-		t.Error("LastEventAt should be set")
-	}
-	if state.Tombstone {
-		t.Error("Tombstone should be false")
-	}
-}
-
-func TestProcessEvent_question_replied_setsBusy(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{
-		SessionID: "s1",
-		Status:    StatusPermission,
-		Source:    SourceEvent,
-	}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "question.replied", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if state.Status != StatusBusy {
-		t.Errorf("Status = %q, want %q (question.replied → BUSY)", state.Status, StatusBusy)
-	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
-	}
-}
-
-func TestProcessEvent_question_rejected_setsBusy(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{
-		SessionID: "s1",
-		Status:    StatusPermission,
-		Source:    SourceEvent,
-	}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "question.rejected", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if state.Status != StatusBusy {
-		t.Errorf("Status = %q, want %q (question.rejected → BUSY)", state.Status, StatusBusy)
-	}
-}
-
-func TestProcessEvent_question_asked_emptySessionID_ignored(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "question.asked", map[string]interface{}{
-		"sessionID": "",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected empty stateMap, got %d entries", n)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// processEvent: session.compacted
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_session_compacted_setsBusy(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{
-		SessionID: "s1",
-		Status:    StatusIdle,
-		Source:    SourceDB,
-		Tombstone: true,
-	}
-	sm.mu.Unlock()
-
-	evt := marshalEvent(t, "session.compacted", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state, ok := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if !ok {
-		t.Fatal("expected session s1 to exist")
-	}
-	if state.Status != StatusBusy {
-		t.Errorf("Status = %q, want %q", state.Status, StatusBusy)
-	}
-	if state.Source != SourceEvent {
-		t.Errorf("Source = %q, want %q", state.Source, SourceEvent)
-	}
-	if state.LastEventAt.IsZero() {
-		t.Error("LastEventAt should be set")
-	}
-	if state.Tombstone {
-		t.Error("Tombstone should be false")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// processEvent: edge cases — malformed / unknown
-// ---------------------------------------------------------------------------
 
 func TestProcessEvent_malformedJSON_droppedSilently(t *testing.T) {
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	sm.processEvent([]byte(`{invalid json}`)) // Should not panic.
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected no state changes for malformed JSON, got %d entries", n)
+	sm.processEvent([]byte(`{invalid`))
+	if len(sm.stateMap) != 0 {
+		t.Errorf("malformed JSON created state: %v", sm.stateMap)
 	}
 }
 
 func TestProcessEvent_unknownEventType_ignored(t *testing.T) {
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "unknown.event", map[string]interface{}{
-		"sessionID": "s1",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected no state changes for unknown event type, got %d entries", n)
+	sm.processEvent(marshalEvent(t, "some.future.event", map[string]interface{}{"sessionID": "u1"}))
+	if len(sm.stateMap) != 0 {
+		t.Errorf("unknown event created state: %v", sm.stateMap)
 	}
 }
 
-func TestProcessEvent_missingPropertiesMap(t *testing.T) {
+func TestProcessEvent_missingDataMap(t *testing.T) {
+	// 无 data 字段的事件（裸 type）不得 panic。
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	// An event with type but nil properties — should be silently handled.
-	data, err := json.Marshal(map[string]interface{}{"type": "session.status"})
-	if err != nil {
-		t.Fatalf("marshal: %v", err)
-	}
-	sm.processEvent(data)
-
-	sm.mu.RLock()
-	n := len(sm.stateMap)
-	sm.mu.RUnlock()
-	if n != 0 {
-		t.Errorf("expected no state changes, got %d entries", n)
+	sm.processEvent([]byte(`{"type":"session.execution.started"}`))
+	if len(sm.stateMap) != 0 {
+		t.Errorf("data-less event created state: %v", sm.stateMap)
 	}
 }
-
-// ---------------------------------------------------------------------------
-// processEvent: empty sessionID for all event types
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_emptySessionID_allTypes(t *testing.T) {
-	eventTypes := []string{
-		"session.status",
-		"session.idle",
-		"session.created",
-		"session.deleted",
-		"session.error",
-		"permission.updated",
-		"permission.replied",
-		"session.compacted",
-	}
-	for _, et := range eventTypes {
-		t.Run(et, func(t *testing.T) {
-			sm := &StateManager{stateMap: make(map[string]*SessionState)}
-			sm.mu.Lock()
-			sm.stateMap["existing"] = &SessionState{SessionID: "existing", Status: StatusBusy}
-			sm.mu.Unlock()
-
-			props := map[string]interface{}{"sessionID": ""}
-			if et == "session.status" {
-				props["status"] = map[string]interface{}{"type": "busy"}
-			}
-			evt := marshalEvent(t, et, props)
-			sm.processEvent(evt)
-
-			sm.mu.RLock()
-			_, emptyExists := sm.stateMap[""]
-			existingState := sm.stateMap["existing"]
-			sm.mu.RUnlock()
-
-			if emptyExists {
-				t.Error("should not create entry with empty sessionID")
-			}
-			if existingState.Status != StatusBusy {
-				t.Error("existing session should not be affected")
-			}
-		})
-	}
-}
-
-// ---------------------------------------------------------------------------
-// processEvent: concurrent safety smoke test
-// ---------------------------------------------------------------------------
 
 func TestProcessEvent_concurrentSafe(t *testing.T) {
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
 	done := make(chan struct{})
-	go func() {
-		for i := 0; i < 100; i++ {
-			evt := marshalEvent(t, "session.status", map[string]interface{}{
-				"sessionID": "s1",
-				"status":    map[string]interface{}{"type": "busy"},
-			})
-			sm.processEvent(evt)
-		}
-		done <- struct{}{}
-	}()
-	go func() {
-		for i := 0; i < 100; i++ {
-			evt := marshalEvent(t, "session.status", map[string]interface{}{
-				"sessionID": "s2",
-				"status":    map[string]interface{}{"type": "idle"},
-			})
-			sm.processEvent(evt)
-		}
-		done <- struct{}{}
-	}()
-	<-done
-	<-done
-
+	for i := 0; i < 8; i++ {
+		go func(i int) {
+			for j := 0; j < 20; j++ {
+				sm.processEvent(marshalEvent(t, "session.execution.started", map[string]interface{}{
+					"sessionID": fmt.Sprintf("s-%d-%d", i, j),
+				}))
+			}
+			done <- struct{}{}
+		}(i)
+	}
+	for i := 0; i < 8; i++ {
+		<-done
+	}
 	sm.mu.RLock()
-	_, s1ok := sm.stateMap["s1"]
-	_, s2ok := sm.stateMap["s2"]
-	sm.mu.RUnlock()
-	if !s1ok {
-		t.Error("session s1 should exist")
-	}
-	if !s2ok {
-		t.Error("session s2 should exist")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// session.created — title/projectID only set when non-empty
-// ---------------------------------------------------------------------------
-
-func TestProcessEvent_session_created_emptyTitleNotSet(t *testing.T) {
-	sm := &StateManager{stateMap: make(map[string]*SessionState)}
-	evt := marshalEvent(t, "session.created", map[string]interface{}{
-		"sessionID": "s1",
-		"title":     "",
-		"projectID": "",
-	})
-	sm.processEvent(evt)
-
-	sm.mu.RLock()
-	state := sm.stateMap["s1"]
-	sm.mu.RUnlock()
-	if state.Title != "" {
-		t.Errorf("Title should be empty, got %q", state.Title)
-	}
-	if state.ProjectID != "" {
-		t.Errorf("ProjectID should be empty, got %q", state.ProjectID)
+	defer sm.mu.RUnlock()
+	if len(sm.stateMap) != 160 {
+		t.Errorf("stateMap size = %d, want 160", len(sm.stateMap))
 	}
 }
 
@@ -1017,7 +399,7 @@ func TestDeriveFromDB_archived(t *testing.T) {
 func TestDeriveFromDB_archivedWithZeroValue(t *testing.T) {
 	// Zero TimeArchived should NOT be considered archived.
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1036,11 +418,11 @@ func TestDeriveFromDB_assistantLastMessage(t *testing.T) {
 	// Requirement 9: Returns IDLE when last message role is "assistant"
 	// and the message is completed (time.completed is set).
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 1, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1058,15 +440,15 @@ func TestDeriveFromDB_assistantLastMessage(t *testing.T) {
 func TestDeriveFromDB_assistantLastMessageMultipleMessages(t *testing.T) {
 	// The most recent message role is "assistant" (completed) → IDLE.
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"user"}', 1000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'user', 2, 1000, 1000, '{"time":{"created":1000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m2', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m2', 's1', 'assistant', 3, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1087,11 +469,11 @@ func TestDeriveFromDB_assistantIncompleteMessage(t *testing.T) {
 	// NOT IDLE. This prevents the periodic DB sync from overwriting the
 	// BUSY state of sessions whose event state has gone stale.
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"assistant","time":{"created":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 4, 2000, 2000, '{"time":{"created":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1109,7 +491,7 @@ func TestDeriveFromDB_assistantIncompleteMessage(t *testing.T) {
 func TestDeriveFromDB_noMessages(t *testing.T) {
 	// Requirement 10: Returns UNKNOWN for sessions without messages.
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, title, time_created, time_updated) VALUES ('s1', 'No Msgs', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, title, time_created, time_updated) VALUES ('s1', 'No Msgs', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1127,11 +509,11 @@ func TestDeriveFromDB_noMessages(t *testing.T) {
 func TestDeriveFromDB_userLastMessage(t *testing.T) {
 	// Requirement 10: Returns UNKNOWN when last message role is not "assistant".
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"user"}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'user', 5, 2000, 2000, '{"time":{"created":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1150,7 +532,7 @@ func TestDeriveFromDB_dbError(t *testing.T) {
 	// When GetLastMessageRoleCompleted returns an error, deriveFromDB returns UNKNOWN.
 	// We force an error by closing the underlying DB.
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, title, time_created, time_updated) VALUES ('s1', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1175,11 +557,11 @@ func TestSyncFromDB_staleEventTakenOver(t *testing.T) {
 	// A stale BUSY event state is taken over by the DB: the session has a
 	// completed assistant message, so deriveFromDB returns IDLE.
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 6, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1218,12 +600,12 @@ func TestSyncFromDB_permissionStaleNotTakenOver(t *testing.T) {
 	// session.idle / session.error clears it — otherwise long permission
 	// waits would degrade to the DB-derived status.
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// Completed assistant message: DB takeover would derive IDLE.
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 7, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1270,12 +652,12 @@ func TestSyncFromDB_errorStaleNotTakenOver(t *testing.T) {
 	// status (BUSY/IDLE), hiding the error display entirely. ERROR stays
 	// until session.idle / the next status event clears it.
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// Completed assistant message: DB takeover would derive IDLE.
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 8, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1321,12 +703,12 @@ func TestStatusForSession_stalePermissionKeptOnDisplay(t *testing.T) {
 	// 否则等待超过 eventStaleAfter 的 session 会在 ViewMsg 中被 deriveFromDB
 	// 错误降级为 BUSY/IDLE——stateMap 与显示不一致。
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
 		// Completed assistant message: deriveFromDB would return IDLE.
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 9, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1353,11 +735,11 @@ func TestStatusForSession_stalePermissionKeptOnDisplay(t *testing.T) {
 
 func TestStatusForSession_staleErrorKeptOnDisplay(t *testing.T) {
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 10, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1386,11 +768,11 @@ func TestStatusForSession_staleBusyStillTakenOver(t *testing.T) {
 	// 非内存态（BUSY）过期后照常回落 deriveFromDB：豁免仅覆盖
 	// PERMISSION / ERROR，不改变 60s 接管语义。
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
-		_, err = wdb.Exec(`INSERT INTO message (id, session_id, data, time_created) VALUES ('m1', 's1', '{"role":"assistant","time":{"created":1500,"completed":2000}}', 2000)`)
+		_, err = wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 's1', 'assistant', 11, 2000, 2000, '{"time":{"created":1500,"streamed":2000,"completed":2000}}')`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1418,7 +800,7 @@ func TestStatusForSession_staleBusyStillTakenOver(t *testing.T) {
 func TestStatusForSession_freshEventStateUsed(t *testing.T) {
 	// 60s 内的事件态照旧直接采用，DB 不参与。
 	d := setupDBWithData(t, func(wdb *sql.DB) {
-		_, err := wdb.Exec(`INSERT INTO session (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
+		_, err := wdb.Exec(`INSERT INTO session_v2 (id, project_id, title, time_created, time_updated) VALUES ('s1', 'global', 'Test', 1000, 1000)`)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1509,66 +891,6 @@ func TestStrProp_stringValue(t *testing.T) {
 	}
 }
 
-func TestNestedStrProp_happyPath(t *testing.T) {
-	m := map[string]interface{}{
-		"status": map[string]interface{}{"type": "busy"},
-	}
-	if got := nestedStrProp(m, "status", "type"); got != "busy" {
-		t.Errorf("nestedStrProp = %q, want %q", got, "busy")
-	}
-}
-
-func TestNestedStrProp_missingOuter(t *testing.T) {
-	m := map[string]interface{}{}
-	if got := nestedStrProp(m, "nope", "type"); got != "" {
-		t.Errorf("nestedStrProp = %q, want %q", got, "")
-	}
-}
-
-func TestNestedStrProp_wrongOuterType(t *testing.T) {
-	m := map[string]interface{}{"status": "not-a-map"}
-	if got := nestedStrProp(m, "status", "type"); got != "" {
-		t.Errorf("nestedStrProp = %q, want %q", got, "")
-	}
-}
-
-func TestNestedStrProp_missingInner(t *testing.T) {
-	m := map[string]interface{}{
-		"status": map[string]interface{}{"other": "value"},
-	}
-	if got := nestedStrProp(m, "status", "type"); got != "" {
-		t.Errorf("nestedStrProp = %q, want %q", got, "")
-	}
-}
-
-// ---------------------------------------------------------------------------
-// mapStatus (used inside processEvent)
-// ---------------------------------------------------------------------------
-
-func TestMapStatus_knownValues(t *testing.T) {
-	tests := []struct {
-		input string
-		want  SessionStatus
-	}{
-		{"idle", StatusIdle},
-		{"busy", StatusBusy},
-		{"thinking", StatusBusy},
-		{"permission", StatusPermission},
-		{"retry", StatusRetry},
-		{"error", StatusError},
-		{"", StatusUnknown},
-		{"anything_else", StatusUnknown},
-	}
-	for _, tt := range tests {
-		t.Run(tt.input, func(t *testing.T) {
-			got := mapStatus(tt.input)
-			if got != tt.want {
-				t.Errorf("mapStatus(%q) = %q, want %q", tt.input, got, tt.want)
-			}
-		})
-	}
-}
-
 // ---------------------------------------------------------------------------
 // Test version of processEvent that the event timestamp is set (sanity)
 // ---------------------------------------------------------------------------
@@ -1576,9 +898,8 @@ func TestMapStatus_knownValues(t *testing.T) {
 func TestProcessEvent_setsLastEventAt(t *testing.T) {
 	sm := &StateManager{stateMap: make(map[string]*SessionState)}
 	before := time.Now()
-	evt := marshalEvent(t, "session.status", map[string]interface{}{
+	evt := marshalEvent(t, "session.execution.started", map[string]interface{}{
 		"sessionID": "s1",
-		"status":    map[string]interface{}{"type": "busy"},
 	})
 	sm.processEvent(evt)
 	after := time.Now()
@@ -1646,7 +967,7 @@ func TestListSessionsForSidebar_SingleSession(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('ses_root', 'global', '', 'root', '/home/user', 'Root Session', '1.0',
 			1, 2000, 0)`)
@@ -1676,15 +997,15 @@ func TestListSessionsForSidebar_AggregateSubsessionStatuses(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('ses_root', 'global', '', 'root', '/home/user', 'Root Session', '1.0',
 			1, 2000, 0)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('ses_child1', 'global', 'ses_root', 'child1', '/home/user', 'Child 1', '1.0',
 			1, 1500, 0)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('ses_child2', 'global', 'ses_root', 'child2', '/home/user', 'Child 2', '1.0',
 			1, 1200, 0)`)
@@ -1717,11 +1038,11 @@ func TestListSessionsForSidebar_FiltersArchived(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('ses_active', 'global', '', 'active', '/home/user', 'Active', '1.0',
 			1, 2000, 0)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('ses_archived', 'global', '', 'archived', '/home/user', 'Archived', '1.0',
 			1, 2000, 1)`)
@@ -1749,7 +1070,7 @@ func TestBuildView_Basic(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			agent, cost, tokens_input, tokens_output, tokens_reasoning, tokens_cache_read,
 			time_created, time_updated, time_archived)
 			VALUES ('ses-1', 'global', '', 'slug1', '/home/user', 'Session One', '1.0',
@@ -1804,11 +1125,11 @@ func TestBuildView_RowStatusAggregatesSubsessions(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('root', 'global', '', 'root', '/home/user', 'Root', '1.0',
 			1, 2000, 0)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('sub', 'global', 'root', 'sub', '/home/user', 'Sub', '1.0',
 			1, 1500, 0)`)
@@ -1817,9 +1138,8 @@ func TestBuildView_RowStatusAggregatesSubsessions(t *testing.T) {
 	sm := NewStateManager(database)
 
 	// Mark subsession as BUSY via event so root should aggregate to BUSY.
-	sm.processEvent(marshalEvent(t, "session.status", map[string]interface{}{
+	sm.processEvent(marshalEvent(t, "session.execution.started", map[string]interface{}{
 		"sessionID": "sub",
-		"status":    map[string]interface{}{"type": "busy"},
 	}))
 
 	view, err := sm.buildView()
@@ -1860,7 +1180,7 @@ func TestBuildView_ArchivedSession(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('archived', 'global', '', 'archived', '/home/user', 'Archived', '1.0',
 			1, 2000, 999)`)
@@ -1908,7 +1228,7 @@ func TestHandleAction_Delete(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('del-1', 'global', '', 'del-1', '/home/user', 'To Delete', '1.0',
 			1, 2000, 0)`)
@@ -1935,7 +1255,7 @@ func TestHandleAction_Export(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('exp-1', 'global', '', 'exp-1', '/home/user', 'To Export', '1.0',
 			1, 2000, 0)`)
@@ -2026,14 +1346,11 @@ func TestHandleRequest_Messages(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {
 		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
 			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
+		wdb.Exec(`INSERT INTO session_v2 (id, project_id, parent_id, slug, directory, title, version,
 			time_created, time_updated, time_archived)
 			VALUES ('msg-1', 'global', '', 'msg-1', '/home/user', 'Messages', '1.0',
 			1, 2000, 0)`)
-		wdb.Exec(`INSERT INTO message (id, session_id, data, time_created)
-			VALUES ('m1', 'msg-1', '{"role":"user"}', 1000)`)
-		wdb.Exec(`INSERT INTO part (id, message_id, session_id, data, time_created)
-			VALUES ('p1', 'm1', 'msg-1', '{"type":"text","text":"hi"}', 1000)`)
+		wdb.Exec(`INSERT INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ('m1', 'msg-1', 'user', 1, 1000, 1000, '{"time":{"created":1000},"text":"hi"}')`)
 	})
 	defer database.Close()
 
@@ -2051,188 +1368,4 @@ func TestHandleRequest_Messages(t *testing.T) {
 	}
 }
 
-// TestProcessEvent_updatesProcessInfo 验证所有携带 pid/tmux 字段的事件类型都会
-// 刷新 sessionProcess 映射并写入 SessionState.ProcessInfo。master 侧共 10 类
-// 非 deleted 状态事件（源分支为 8 类，此处补 question.asked / question.replied）。
-func TestProcessEvent_updatesProcessInfo(t *testing.T) {
-	sm := NewStateManager(nil)
-
-	cases := []struct {
-		typ   string
-		props map[string]interface{}
-	}{
-		{"session.status", map[string]interface{}{
-			"sessionID": "s-status",
-			"status":    map[string]interface{}{"type": "busy"},
-		}},
-		{"session.idle", map[string]interface{}{"sessionID": "s-idle"}},
-		{"session.created", map[string]interface{}{"sessionID": "s-created"}},
-		{"session.error", map[string]interface{}{"sessionID": "s-error"}},
-		{"permission.updated", map[string]interface{}{"sessionID": "s-perm-updated"}},
-		{"permission.asked", map[string]interface{}{"sessionID": "s-perm-asked"}},
-		{"permission.replied", map[string]interface{}{"sessionID": "s-perm-replied"}},
-		{"question.asked", map[string]interface{}{"sessionID": "s-question-asked"}},
-		{"question.replied", map[string]interface{}{"sessionID": "s-question-replied"}},
-		{"session.compacted", map[string]interface{}{"sessionID": "s-compacted"}},
-	}
-
-	for _, tc := range cases {
-		t.Run(tc.typ, func(t *testing.T) {
-			tc.props["pid"] = 42
-			tc.props["tmuxPane"] = "%12"
-			tc.props["tmuxSession"] = "$0"
-			sm.processEvent(marshalEvent(t, tc.typ, tc.props))
-
-			sid := tc.props["sessionID"].(string)
-			sm.mu.RLock()
-			info := sm.sessionProcess[sid]
-			state := sm.stateMap[sid]
-			_, indexed := sm.pidIndex[42][sid]
-			sm.mu.RUnlock()
-
-			if info == nil {
-				t.Fatalf("expected sessionProcess entry for %s", sid)
-			}
-			if info.PID != 42 {
-				t.Errorf("PID = %d, want 42", info.PID)
-			}
-			if info.TMUXPane != "%12" {
-				t.Errorf("TMUXPane = %q, want %%12", info.TMUXPane)
-			}
-			if info.TMUXSession != "$0" {
-				t.Errorf("TMUXSession = %q, want $0", info.TMUXSession)
-			}
-			if state == nil || state.ProcessInfo != info {
-				t.Error("expected SessionState.ProcessInfo to point to the same ProcessInfo")
-			}
-			if !indexed {
-				t.Errorf("expected pidIndex[42] to contain %s", sid)
-			}
-		})
-	}
-}
-
-// TestProcessEvent_processInfo_pidChangeMovesIndex 验证同一 session 换 pid 后
-// 旧 pid 索引被移除、新 pid 索引生效。
-func TestProcessEvent_processInfo_pidChangeMovesIndex(t *testing.T) {
-	sm := NewStateManager(nil)
-	sid := "s-moving"
-
-	sm.processEvent(marshalEvent(t, "session.status", map[string]interface{}{
-		"sessionID":   sid,
-		"status":      map[string]interface{}{"type": "busy"},
-		"pid":         100,
-		"tmuxPane":    "%1",
-		"tmuxSession": "$1",
-	}))
-
-	sm.processEvent(marshalEvent(t, "session.status", map[string]interface{}{
-		"sessionID":   sid,
-		"status":      map[string]interface{}{"type": "idle"},
-		"pid":         200,
-		"tmuxPane":    "%2",
-		"tmuxSession": "$2",
-	}))
-
-	sm.mu.RLock()
-	info := sm.sessionProcess[sid]
-	_, oldIndexed := sm.pidIndex[100][sid]
-	_, newIndexed := sm.pidIndex[200][sid]
-	sm.mu.RUnlock()
-
-	if info.PID != 200 {
-		t.Errorf("PID = %d, want 200", info.PID)
-	}
-	if oldIndexed {
-		t.Error("old pid index should have been removed")
-	}
-	if !newIndexed {
-		t.Error("new pid index should contain the session")
-	}
-}
-
-// TestOnDisconnect_clearsMappings 验证 event-source 连接断开时按 pid 清理
-// sessionProcess / pidIndex / SessionState.ProcessInfo，无关 pid 不受影响。
-func TestOnDisconnect_clearsMappings(t *testing.T) {
-	sm := NewStateManager(nil)
-
-	sm.mu.Lock()
-	sm.stateMap["s1"] = &SessionState{SessionID: "s1", Status: StatusBusy, ProcessInfo: &ProcessInfo{PID: 123}}
-	sm.stateMap["s2"] = &SessionState{SessionID: "s2", Status: StatusBusy, ProcessInfo: &ProcessInfo{PID: 123}}
-	sm.stateMap["s3"] = &SessionState{SessionID: "s3", Status: StatusBusy, ProcessInfo: &ProcessInfo{PID: 999}}
-	sm.sessionProcess["s1"] = sm.stateMap["s1"].ProcessInfo
-	sm.sessionProcess["s2"] = sm.stateMap["s2"].ProcessInfo
-	sm.sessionProcess["s3"] = sm.stateMap["s3"].ProcessInfo
-	sm.pidIndex[123] = map[string]struct{}{"s1": {}, "s2": {}}
-	sm.pidIndex[999] = map[string]struct{}{"s3": {}}
-	sm.mu.Unlock()
-
-	sm.onDisconnect(123)
-
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-
-	if sm.sessionProcess["s1"] != nil || sm.sessionProcess["s2"] != nil {
-		t.Error("sessionProcess entries for pid 123 should be removed")
-	}
-	if sm.sessionProcess["s3"] == nil {
-		t.Error("sessionProcess entry for unrelated pid should remain")
-	}
-	if sm.stateMap["s1"].ProcessInfo != nil || sm.stateMap["s2"].ProcessInfo != nil {
-		t.Error("SessionState.ProcessInfo for pid 123 should be cleared")
-	}
-	if sm.stateMap["s3"].ProcessInfo == nil {
-		t.Error("SessionState.ProcessInfo for unrelated pid should remain")
-	}
-	if _, ok := sm.pidIndex[123]; ok {
-		t.Error("pidIndex[123] should be deleted")
-	}
-	if _, ok := sm.pidIndex[999]; !ok {
-		t.Error("pidIndex[999] should remain")
-	}
-}
-
 // TestBuildView_IncludesTMUXFields 验证 buildView 把 sessionProcess 映射注入
-// ViewSession 的 PID/TMUXPane/TMUXSession 字段（快照+注入合流方式）。
-func TestBuildView_IncludesTMUXFields(t *testing.T) {
-	database := setupDBWithData(t, func(wdb *sql.DB) {
-		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
-			VALUES ('global', '/home/user', '', 'global', 1, 1000)`)
-		wdb.Exec(`INSERT INTO session (id, project_id, parent_id, slug, directory, title, version,
-			time_created, time_updated, time_archived)
-			VALUES ('tmux-session', 'global', '', 'tmux', '/home/user', 'TMUX Session', '1.0',
-			1, 2000, 0)`)
-	})
-	defer database.Close()
-
-	sm := NewStateManager(database)
-	sm.processEvent(marshalEvent(t, "session.status", map[string]interface{}{
-		"sessionID":   "tmux-session",
-		"status":      map[string]interface{}{"type": "busy"},
-		"pid":         1234,
-		"tmuxPane":    "%5",
-		"tmuxSession": "$2",
-	}))
-
-	view, err := sm.buildView()
-	if err != nil {
-		t.Fatalf("buildView error: %v", err)
-	}
-	if len(view.Projects) != 1 || len(view.Projects[0].Sessions) != 1 {
-		t.Fatalf("expected 1 project with 1 session, got %+v", view.Projects)
-	}
-
-	s := view.Projects[0].Sessions[0]
-	if s.SessionID != "tmux-session" {
-		t.Fatalf("session id = %q, want tmux-session", s.SessionID)
-	}
-	if s.PID != 1234 {
-		t.Errorf("PID = %d, want 1234", s.PID)
-	}
-	if s.TMUXPane != "%5" {
-		t.Errorf("TMUXPane = %q, want %%5", s.TMUXPane)
-	}
-	if s.TMUXSession != "$2" {
-		t.Errorf("TMUXSession = %q, want $2", s.TMUXSession)
-	}
-}

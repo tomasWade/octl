@@ -13,6 +13,7 @@ import (
 	_ "modernc.org/sqlite"
 
 	"github.com/tomasWade/octl/internal/db"
+	"github.com/tomasWade/octl/internal/dbtest"
 	"github.com/tomasWade/octl/internal/types"
 )
 
@@ -36,80 +37,38 @@ func setupTestDB(t *testing.T) (*db.DB, string) {
 		t.Fatalf("Failed to open DB for writing: %v", err)
 	}
 
-	schema := `
-	CREATE TABLE IF NOT EXISTS session (
-		id TEXT PRIMARY KEY,
-		project_id TEXT,
-		parent_id TEXT,
-		slug TEXT,
-		directory TEXT,
-		title TEXT,
-		version TEXT,
-		agent TEXT,
-		model TEXT,
-		cost REAL DEFAULT 0,
-		tokens_input INTEGER DEFAULT 0,
-		tokens_output INTEGER DEFAULT 0,
-		tokens_reasoning INTEGER DEFAULT 0,
-		tokens_cache_read INTEGER DEFAULT 0,
-		tokens_cache_write INTEGER DEFAULT 0,
-		time_created INTEGER,
-		time_updated INTEGER,
-		time_compacting INTEGER DEFAULT 0,
-		time_archived INTEGER,
-		path TEXT,
-		workspace_id TEXT,
-		summary_additions INTEGER DEFAULT 0,
-		summary_deletions INTEGER DEFAULT 0,
-		summary_files INTEGER DEFAULT 0,
-		summary_diffs TEXT DEFAULT ''
-	);
-	CREATE TABLE IF NOT EXISTS message (
-		id TEXT PRIMARY KEY,
-		session_id TEXT,
-		data TEXT,
-		time_created INTEGER
-	);
-	CREATE TABLE IF NOT EXISTS part (
-		id TEXT PRIMARY KEY,
-		message_id TEXT,
-		session_id TEXT,
-		data TEXT,
-		time_created INTEGER
-	);
-	`
-	if _, err := writeDB.Exec(schema); err != nil {
+	if _, err := writeDB.Exec(dbtest.Schema); err != nil {
 		writeDB.Close()
 		t.Fatalf("Failed to create schema: %v", err)
 	}
 
-	testData := `
-	INSERT INTO session (id, project_id, slug, directory, title, version, agent, model, cost, tokens_input, tokens_output, time_created, time_updated, time_archived)
-	VALUES
-		('sess-export-1', 'proj-1', 'test-session-1', '/test/dir1', 'Test Session 1', 'v1', 'coder', '{"id": "gpt-4", "providerID": "openai"}', 1.50, 1000, 500, 1700000000000, 1700000100000, NULL),
-		('sess-export-2', 'proj-1', 'test-session-2', '/test/dir2', 'Test Session 2', 'v1', 'reviewer', '{"id": "gpt-4", "providerID": "openai"}', 2.00, 1500, 750, 1700000200000, 1700000300000, NULL);
+	dbtest.InsertSession(t, writeDB, dbtest.SessionSpec{
+		ID: "sess-export-1", ProjectID: "proj-1", Directory: "/test/dir1", Title: "Test Session 1",
+		Agent: "coder", Model: `{"id": "gpt-4", "providerID": "openai"}`,
+		Cost: 1.50, TokensIn: 1000, TokensOut: 500,
+		TimeCreated: 1700000000000, TimeUpdated: 1700000100000,
+	})
+	dbtest.InsertSession(t, writeDB, dbtest.SessionSpec{
+		ID: "sess-export-2", ProjectID: "proj-1", Directory: "/test/dir2", Title: "Test Session 2",
+		Agent: "reviewer", Model: `{"id": "gpt-4", "providerID": "openai"}`,
+		Cost: 2.00, TokensIn: 1500, TokensOut: 750,
+		TimeCreated: 1700000200000, TimeUpdated: 1700000300000,
+	})
+	dbtest.InsertMessage(t, writeDB, dbtest.MsgSpec{
+		ID: "msg-e1", SessionID: "sess-export-1", Type: "user", Seq: 1,
+		Texts: []string{"Hello, write some code"}, CreatedMs: 1700000001000,
+	})
+	dbtest.InsertMessage(t, writeDB, dbtest.MsgSpec{
+		ID: "msg-e2", SessionID: "sess-export-1", Type: "assistant", Seq: 2,
+		Texts: []string{"Here is the code"}, CreatedMs: 1700000002000,
+	})
 
-	INSERT INTO message (id, session_id, data, time_created)
-	VALUES
-		('msg-e1', 'sess-export-1', '{"role": "user"}', 1700000001000),
-		('msg-e2', 'sess-export-1', '{"role": "assistant"}', 1700000002000);
-
-	INSERT INTO part (id, message_id, session_id, data, time_created)
-	VALUES
-		('part-e1', 'msg-e1', 'sess-export-1', '{"text": "Hello, write some code"}', 1700000001000),
-		('part-e2', 'msg-e2', 'sess-export-1', '{"text": "Here is the code"}', 1700000002000);
-	`
-	if _, err := writeDB.Exec(testData); err != nil {
-		writeDB.Close()
-		t.Fatalf("Failed to insert test data: %v", err)
-	}
 	writeDB.Close()
 
 	d, err := db.New(dbPath)
 	if err != nil {
-		t.Fatalf("db.New() error = %v", err)
+		t.Fatalf("New() error = %v", err)
 	}
-
 	return d, dir
 }
 
