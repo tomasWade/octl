@@ -1,0 +1,14 @@
+{
+  "name": "octl-plugin-finish",
+  "version": "0.1.0",
+  "description": "/finish — 删除当前 session 并智能退出（多 tab 关当前 tab，单 tab 退出 TUI）",
+  "type": "module",
+  "exports": {
+    "./tui": "./src/tui.tsx"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.6.6",
+    "@opentui/solid": ">=0.6.6",
+    "solid-js": ">=1.9.0"
+  }
+}
