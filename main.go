@@ -27,11 +27,6 @@ func main() {
 		os.Exit(runQuery(os.Args[2:]))
 	}
 
-	// 子命令 "report" 在标准 flag 解析前拦截：请求 daemon 生成底片并落盘。
-	if len(os.Args) > 1 && os.Args[1] == "report" {
-		os.Exit(runReport(os.Args[2:]))
-	}
-
 	// 动作类子命令（delete/create/fork/send/purge）在标准 flag 解析前
 	// 拦截：一次性向 daemon 发送 action 并等待 result 后退出，不进入 TUI。
 	if len(os.Args) > 1 {
@@ -93,8 +88,7 @@ func printMainUsage(out io.Writer, fs *flag.FlagSet) {
 	fmt.Fprintf(out, "Usage:\n")
 	fmt.Fprintf(out, "  octl [flags]           Launch the TUI (default)\n")
 	fmt.Fprintf(out, "  octl --daemon [flags]  Run the daemon service (foreground)\n")
-	fmt.Fprintf(out, "  octl query [flags]     One-shot daemon query: snaps | sessions | messages <id> | daily\n")
-	fmt.Fprintf(out, "  octl report [flags]    Write the daily raw digest (daily factual base)\n")
+	fmt.Fprintf(out, "  octl query [flags]     One-shot daemon query: snaps | sessions | messages <id> | daily | find\n")
 	fmt.Fprintf(out, "  octl delete [flags]    Delete sessions (fuzzy id match, batch)\n")
 	fmt.Fprintf(out, "  octl create [flags]    Create a session with an initial message\n")
 	fmt.Fprintf(out, "  octl fork [flags]      Fork a session with a new message\n")
@@ -105,10 +99,8 @@ func printMainUsage(out io.Writer, fs *flag.FlagSet) {
 	fs.PrintDefaults()
 	fmt.Fprintf(out, "\nSubcommands:\n")
 	fmt.Fprintf(out, "  query      Query the daemon without a TUI and exit\n")
-	fmt.Fprintf(out, "             Methods: snaps | sessions | messages <sessionId> | daily\n")
+	fmt.Fprintf(out, "             Methods: snaps | sessions | messages <sessionId> | daily | find\n")
 	fmt.Fprintf(out, "             Run `octl query` with no arguments for full help\n")
-	fmt.Fprintf(out, "  report     Write the daily raw digest to disk (daemon-side, markdown)\n")
-	fmt.Fprintf(out, "             Usage: octl report [--date <day> | --from <t> [--to <t>]] [--dir <path>]\n")
 	fmt.Fprintf(out, "  delete     Delete sessions without a TUI (fuzzy match, batch, --yes)\n")
 	fmt.Fprintf(out, "             Usage: octl delete <sessionId>... [--yes]\n")
 	fmt.Fprintf(out, "  create     Create a session with an initial message\n")

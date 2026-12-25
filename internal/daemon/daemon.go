@@ -481,23 +481,18 @@ func (sm *StateManager) handleRequestMsg(cl *clientConn, req RequestMsg) {
 			return
 		}
 		digest, err := sm.buildDailyDigest(req.From, req.To)
+		// 单线骨架失败已在 attachSkeletons 内部降级（记日志、该线留空），
+		// 其返回值目前恒为 nil；此处错误分支仅作防御保留。
+		if err == nil && req.Skeletons {
+			err = sm.attachSkeletons(digest, req.SkeletonLimit)
+		}
 		if err != nil {
 			cl.write(ResponseMsg{Type: "response", ID: req.ID, Ok: false, Error: err.Error()})
 		} else {
 			cl.write(ResponseMsg{Type: "response", ID: req.ID, Ok: true, Daily: digest})
 		}
-	case "report":
-		if req.From <= 0 || req.To <= req.From {
-			cl.write(ResponseMsg{Type: "response", ID: req.ID, Ok: false,
-				Error: fmt.Sprintf("report requires 0 < from < to (unix ms), got from=%d to=%d", req.From, req.To)})
-			return
-		}
-		result, err := sm.writeReport(req.From, req.To, req.Dir)
-		if err != nil {
-			cl.write(ResponseMsg{Type: "response", ID: req.ID, Ok: false, Error: err.Error()})
-		} else {
-			cl.write(ResponseMsg{Type: "response", ID: req.ID, Ok: true, Report: result})
-		}
+	case "find":
+		sm.handleFind(cl, req)
 	default:
 		cl.write(ResponseMsg{Type: "response", ID: req.ID, Ok: false,
 			Error: fmt.Sprintf("unknown method %q", req.Method)})

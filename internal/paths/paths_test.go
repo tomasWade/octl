@@ -21,7 +21,6 @@ func TestDerive(t *testing.T) {
 	}{
 		{"SocketPath", SocketPath, filepath.Join(wantDir, "octl.sock")},
 		{"StatePath", StatePath, filepath.Join(wantDir, "state.json")},
-		{"DailyDir", DailyDir, filepath.Join(wantDir, "daily")},
 		{"ShadowDBPath", ShadowDBPath, filepath.Join(wantDir, "shadow.db")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

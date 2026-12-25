@@ -28,9 +28,8 @@
 
 ```
 main.go
-  ├── query.go               "octl query" 子命令：一次性查询 daemon（snaps/sessions/messages/daily）
+  ├── query.go               "octl query" 子命令：一次性查询 daemon（snaps/sessions/messages/daily/find）
   ├── action.go              "octl delete/create/fork/send/purge" 动作子命令
-  ├── report.go              "octl report" 子命令：日报底片落盘
   └── main.go 内 runDaemon/runTUI
 ├── internal/tui/            Bubble Tea 应用外壳
 │     ├── app.go             顶层模型：视图切换、daemon 连接、消息路由、favoritesMap
@@ -44,8 +43,9 @@ main.go
 │     ├── daemon.go          StateManager：事件状态机、DB 同步、ViewMsg、action 执行
 │     ├── occlient.go        opencode v2 客户端：服务发现 + SSE 订阅 + REST（active/permission/reply）
 │     ├── state.go           收藏持久化（state.json v3，仅收藏）
-│     ├── daily.go           "daily" 时间窗口聚合
-│     ├── report.go          底片导出 + shadowPurgeAction
+│     ├── daily.go           "daily" 时间窗口聚合 + 骨架附加（--skeletons）
+│     ├── find.go            "find" 内容检索（影子库 session 级汇总）
+│     ├── purge.go           shadowPurgeAction（影子库真删除出口）
 │     ├── shadow.go          影子库对账（水位线 + 事件定向 + 删除标记 + 保留期）
 │     ├── client.go          TUI 侧 Unix socket 客户端
 │     ├── query.go           QueryOnce（CLI 一次性查询）
@@ -55,7 +55,6 @@ main.go
 ├── internal/dbtest/         测试夹具共享包（v2 DDL + InsertSession/InsertMessage）
 ├── internal/manage/         管理操作封装（delete/export/create/fork/send，走 opencode CLI）
 ├── internal/paths/          octl 自有数据路径唯一出处（~/.local/share/octl/）
-├── internal/report/         日报底片渲染落盘
 ├── internal/shadow/         影子库（~/.local/share/octl/shadow.db）
 ├── internal/types/          纯数据模型
 ├── cmd/dbtest/              针对真实数据库的手动集成测试工具
@@ -100,7 +99,7 @@ octl              # 启动 TUI（默认）
 | `--refresh-time` | `5` | 已废弃；刷新由 daemon 推送驱动 |
 | `--retention-days` | `180` | 影子库保留期（天），0=永不过期 |
 
-子命令：`query`（snaps/sessions/messages/daily）、`report`、`delete`/`create`/`fork`/`send`/`purge`。flags 位置不限（reorderArgs 重排后交标准 flag 包）；退出码 `0` 成功 / `1` 运行错误 / `2` 用法错误；stdout 只出结果。
+子命令：`query`（snaps/sessions/messages/daily/find）、`delete`/`create`/`fork`/`send`/`purge`。flags 位置不限（reorderArgs 重排后交标准 flag 包）；退出码 `0` 成功 / `1` 运行错误 / `2` 用法错误；stdout 只出结果。
 
 ### query 子命令
 
@@ -108,15 +107,8 @@ octl              # 启动 TUI（默认）
 - `sessions`：project/session 树。
 - `messages <sessionId>`：对话内容；模糊匹配（小写子串，唯一命中才执行）。`--nums` 选择器（`1`/`0`/`-1`/`3-5`/`1,3,-1`/`all`，客户端解析）。
 - `daily`：时间窗口聚合。缺省=今天；`--date` 单日（与 `--from/--to` 互斥）；`--from` 可单独用；`from >= to` 报错；窗口 `[from, to)` 毫秒。聚合见 `internal/daemon/daily.go`：活跃=窗口内有内容消息；摘录名额=全局按窗口消息数前 100（用户首条 120 rune / assistant 末条 500 rune）；僵尸=未归档且闲置>48h 且 30d 内有活动（上限 20）；StuckStates=内存态 PERMISSION/ERROR。**octl 只输出事实，叙事总结由消费方完成**。
-
-### report 子命令
-
-`octl report` 请求 daemon 生成底片并落盘（wire `report` 方法 → `buildDailyDigest` + 骨架（影子库优先）+ `internal/report` 渲染）：
-
-- 默认当日窗口；`--date` / `--from [--to]` / `--dir` / `--json`。
-- `<date>.raw.md` 整体覆盖（临时文件 + rename 原子替换）。
-- 内容严格机械：统计注释行 + 项目分节 + session 元数据 + 用户消息骨架（SQL 层 part 截 1000、Go 层单条 2000 rune）。
-- 仅手动触发；日报 skill 是消费方（叙事写 `daily/<date>.md`）。
+- `daily --skeletons`：为活跃线附带窗口内用户消息骨架（`--skeleton-limit N` 按窗口消息数降序取前 N 条线，0=全部；空骨架线——窗口内无用户消息——不占名额；打开时默认超时放宽 30s）。这是旧底片文件机制的替代——要文件就 `octl query daily --json --skeletons > day.md` 重定向，octl 不落盘。
+- `find`：影子库内容检索（session 级汇总）。`--contains`（text/reasoning 子串，LIKE ASCII 大小写不敏感、通配符字面转义）与 `--title` 至少一个；`--role user|assistant`、`--project`（id 或项目名精确匹配）、`--from/--to` 过滤命中消息时间、`--limit` 默认 20。返回命中数（仅标题检索恒为 0，排序退化为末次活动时间降序）/首末命中时间/首处片段（~200 rune），覆盖全史含已删线（`[deleted]` 标记）；数据新鲜度受影子库对账约束（回合结束即镜像，最坏滞后约 5 分钟）。原文深读走 `messages`。
 
 ### 动作子命令
 
@@ -128,7 +120,7 @@ octl              # 启动 TUI（默认）
 
 ### 运行依赖
 
-- octl 自有数据统一住 `~/.local/share/octl/`（`internal/paths`）：`octl.sock`、`state.json`（仅收藏）、`daily/`、`shadow.db`。
+- octl 自有数据统一住 `~/.local/share/octl/`（`internal/paths`）：`octl.sock`、`state.json`（仅收藏）、`shadow.db`。
 - opencode v2 数据：`~/.local/share/opencode/opencode.db`（内容层）+ `~/.local/state/opencode/service.json`（服务发现：url + password）。
 - TUI 未连上 daemon 时右上角 `🔴 OFFLINE`，指数退避重连（250ms→5s）。
 - daemon 未发现 opencode server 时 DB-only 降级（`ViewStats.ServerOnline=false`），每 10s 重试发现。
@@ -175,7 +167,7 @@ socket **只接受订阅者**：第一条消息必须是 `{"type":"subscribe"}`�
 
 ### Wire Protocol（JSON Lines）
 
-- 客户端 → daemon：`subscribe`（channels: snapshot/view/query）、`ping`、`request`（snapshot|listSessions|messages|daily|report）、`action`（delete|export|create|fork|send|favorite|unfavorite|purge|**permissionReply**）
+- 客户端 → daemon：`subscribe`（channels: snapshot/view/query）、`ping`、`request`（snapshot|listSessions|messages|daily|find）、`action`（delete|export|create|fork|send|favorite|unfavorite|purge|**permissionReply**）
 - daemon → 客户端：`subscribed`、`view`（含 favorites/isFavorite/serverOnline）、`pong`、`response`、`progress`、`result`（写回发起连接，不广播）
 - `permissionReply` action：`sessionId` + `permissionDecision`（once|always|reject）+ 可选 `permissionRequestId`（缺省用内存态锚点，再查 API）
 
@@ -273,10 +265,10 @@ go run ./cmd/dbtest    # 手动检查真实数据库（可选）
 - daemon 测试的事件直灌走 `marshalEvent`（构造 `{"type","data":{...}}` v2 信封）与 `feedEvent`（送 eventCh，走 Run 消费路径）。
 - socket 连接测试：非 subscribe 第一条消息必须被拒且不产生状态。
 - `internal/db`：查询正确性、NULL COALESCE、content 展开（text/reasoning/tool 过滤、idle 排除）、窗口边界、摘录/骨架截断。
-- `internal/daemon`：v2 事件状态机全表、权限字段捕获与清理、form 解析、DB 同步接管/豁免、tombstone、影子库对账（回填/增量/定向/删除抢救/保留期/purge）、daily 分类、query/action once、收藏幂等、state v3 持久化、非订阅连接拒绝。
+- `internal/daemon`：v2 事件状态机全表、权限字段捕获与清理、form 解析、DB 同步接管/豁免、tombstone、影子库对账（回填/增量/定向/删除抢救/保留期/purge）、daily 分类、daily 骨架附加（名额/关闭态）、wire find（参数校验/project 解析/删除线可检索）、query/action once、收藏幂等、state v3 持久化、非订阅连接拒绝。
 - `internal/manage`：CLI 参数形态（v2 无 --dir）、导出 JSON、幂等删除（"Session not found" 小写匹配）、project 删除保护。
 - `internal/tui`：视图切换、收藏 toggle、ViewMsg 重建、重连退避曲线、Manage 两视图收敛。
-- 根包：query flags/--nums/daily 窗口解析、action 模糊匹配/批量、help 回归（主帮助不含 install/plugins 字样）。
+- 根包：query flags/--nums/daily 窗口解析/daily 骨架与 find 的 help 回归/action 模糊匹配/批量、help 回归（主帮助不含 install/plugins/report 字样）。
 
 ## 代码风格与约定
 

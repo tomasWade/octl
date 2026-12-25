@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -558,4 +559,98 @@ func TestHandleAction_UnknownStillRejected(t *testing.T) {
 	if resp.Error == "" {
 		t.Errorf("unknown action 应报错")
 	}
+}
+
+// TestHandleRequest_Find wire "find"：影子库全史内容检索（含已删线）、
+// 参数校验、project 名/id 解析。find 只做 session 级汇总，原文深读由
+// 消费方走 "messages" 请求。
+func TestHandleRequest_Find(t *testing.T) {
+	sm, _, _ := setupShadowEnv(t, func(wdb *sql.DB) {
+		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
+			VALUES ('p', '/w', '', 'ProjP', 1, 1000)`)
+		dailyInsertSession(wdb, "s1", "p", "主线", 1000, 5000, 0)
+		insertMessageFull(wdb, "m1", "s1", "user", 1100, 1200, map[string]string{"text": "查一下 TosPut 用法"})
+		insertMessageFull(wdb, "m2", "s1", "assistant", 1300, 1400, map[string]string{"text": "TosPut 会先 PUT 再签名"})
+	})
+	if err := sm.shadowReconcile(); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+
+	decode := func(req RequestMsg) ResponseMsg {
+		t.Helper()
+		buf := &bytes.Buffer{}
+		cl := &clientConn{enc: json.NewEncoder(buf)}
+		sm.handleRequestMsg(cl, req)
+		var resp ResponseMsg
+		if err := json.Unmarshal(buf.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v (%s)", err, buf.String())
+		}
+		return resp
+	}
+
+	t.Run("missing criteria", func(t *testing.T) {
+		if resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f1"}); resp.Ok {
+			t.Errorf("无 contains/title 应报错")
+		}
+	})
+	t.Run("bad role", func(t *testing.T) {
+		if resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f2", Contains: "x", Role: "tool"}); resp.Ok {
+			t.Errorf("非法 role 应报错")
+		}
+	})
+	t.Run("bad window", func(t *testing.T) {
+		if resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f3", Contains: "x", From: 200, To: 100}); resp.Ok {
+			t.Errorf("from>=to 应报错")
+		}
+	})
+	t.Run("hit with snippets", func(t *testing.T) {
+		resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f4", Contains: "TosPut"})
+		if !resp.Ok {
+			t.Fatalf("ok=false: %s", resp.Error)
+		}
+		if len(resp.Find) != 1 {
+			t.Fatalf("find = %d hits, want 1", len(resp.Find))
+		}
+		h := resp.Find[0]
+		if h.SessionID != "s1" || h.MatchCount != 2 || h.Deleted {
+			t.Errorf("hit = %+v", h)
+		}
+		if h.FirstMatchMs != 1100 || h.LastMatchMs != 1300 {
+			t.Errorf("窗口 = [%d, %d], want [1100, 1300]", h.FirstMatchMs, h.LastMatchMs)
+		}
+		if h.Snippet == "" || !strings.Contains(h.Snippet, "TosPut") {
+			t.Errorf("snippet = %q", h.Snippet)
+		}
+	})
+	t.Run("role filter narrows", func(t *testing.T) {
+		resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f5", Contains: "TosPut", Role: "assistant"})
+		if !resp.Ok || len(resp.Find) != 1 || resp.Find[0].MatchCount != 1 {
+			t.Errorf("find = %+v, want s1 x1（仅 assistant）", resp.Find)
+		}
+	})
+	t.Run("unknown project", func(t *testing.T) {
+		resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f6", Contains: "x", Project: "nope"})
+		if resp.Ok || !strings.Contains(resp.Error, "unknown project") {
+			t.Errorf("未知 project 应报错, got ok=%v err=%q", resp.Ok, resp.Error)
+		}
+	})
+	t.Run("project by name", func(t *testing.T) {
+		resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f7", Contains: "TosPut", Project: "ProjP"})
+		if !resp.Ok {
+			t.Fatalf("项目名解析失败: %s", resp.Error)
+		}
+		if len(resp.Find) != 1 {
+			t.Errorf("find = %d hits, want 1", len(resp.Find))
+		}
+	})
+	t.Run("deleted line still searchable", func(t *testing.T) {
+		sm.shadowMarkDeleted([]string{"s1"})
+		resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f8", Contains: "TosPut"})
+		if !resp.Ok || len(resp.Find) != 1 {
+			t.Fatalf("find = %+v err=%q, want 1 hit", resp.Find, resp.Error)
+		}
+		if !resp.Find[0].Deleted {
+			t.Errorf("已删线缺 deleted 标记: %+v", resp.Find[0])
+		}
+	})
 }

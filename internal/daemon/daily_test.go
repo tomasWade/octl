@@ -301,6 +301,136 @@ func TestBuildDailyDigest_ListsNeverNull(t *testing.T) {
 	}
 }
 
+// TestDailySkeletons 验证 wire daily 的骨架附加：Skeletons 打开时活跃线
+// 带用户骨架（assistant 不计入），SkeletonLimit 按窗口消息数降序截断，
+// 未请求时 JSON 中不出现 skeleton 字段。
+func TestDailySkeletons(t *testing.T) {
+	database := setupDBWithData(t, func(wdb *sql.DB) {
+		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
+			VALUES ('global', '/g', '', 'global', 1, 1000)`)
+		// s1 两条内容消息（用户+assistant），s2 一条用户消息：
+		// 名额按窗口消息数降序时 s1 在前。
+		dailyInsertSession(wdb, "s1", "global", "两条消息", 500, 15000, 0)
+		dailyInsertMessage(wdb, "m1", "s1", "user", "第一条骨架", 11000)
+		dailyInsertMessage(wdb, "m2", "s1", "assistant", "回答", 12000)
+		dailyInsertSession(wdb, "s2", "global", "一条消息", 500, 13000, 0)
+		dailyInsertMessage(wdb, "m3", "s2", "user", "第二条骨架", 13000)
+	})
+	defer database.Close()
+	sm := NewStateManager(database)
+
+	decode := func(req RequestMsg) (*DailyDigest, []byte) {
+		t.Helper()
+		buf := &bytes.Buffer{}
+		cl := &clientConn{enc: json.NewEncoder(buf)}
+		sm.handleRequestMsg(cl, req)
+		var resp ResponseMsg
+		if err := json.Unmarshal(buf.Bytes(), &resp); err != nil {
+			t.Fatalf("decode response: %v (%s)", err, buf.String())
+		}
+		if !resp.Ok {
+			t.Fatalf("ok=false: %s", resp.Error)
+		}
+		return resp.Daily, buf.Bytes()
+	}
+
+	t.Run("all skeletons", func(t *testing.T) {
+		d, _ := decode(RequestMsg{Type: "request", Method: "daily", ID: "r1", From: 10000, To: 20000, Skeletons: true})
+		total := 0
+		for _, p := range d.Projects {
+			for _, s := range p.ActiveSessions {
+				total++
+				if len(s.Skeleton) == 0 {
+					t.Errorf("session %s 缺骨架", s.SessionID)
+				}
+				for _, e := range s.Skeleton {
+					if strings.Contains(e.Text, "回答") {
+						t.Errorf("骨架混入 assistant 内容: %+v", e)
+					}
+				}
+			}
+		}
+		if total != 2 {
+			t.Fatalf("active sessions = %d, want 2", total)
+		}
+		// s1 的骨架应只有用户消息一条。
+		for _, p := range d.Projects {
+			for _, s := range p.ActiveSessions {
+				if s.SessionID == "s1" && len(s.Skeleton) != 1 {
+					t.Errorf("s1 skeleton = %d 条, want 1（仅用户消息）", len(s.Skeleton))
+				}
+			}
+		}
+	})
+
+	t.Run("limit keeps busiest session", func(t *testing.T) {
+		d, _ := decode(RequestMsg{Type: "request", Method: "daily", ID: "r2", From: 10000, To: 20000, Skeletons: true, SkeletonLimit: 1})
+		var with, without []string
+		for _, p := range d.Projects {
+			for _, s := range p.ActiveSessions {
+				if len(s.Skeleton) > 0 {
+					with = append(with, s.SessionID)
+				} else {
+					without = append(without, s.SessionID)
+				}
+			}
+		}
+		if len(with) != 1 || with[0] != "s1" {
+			t.Errorf("限 1 名额应给消息最多的 s1, got with=%v without=%v", with, without)
+		}
+		if len(without) != 1 {
+			t.Errorf("另一线不应带骨架, got %v", without)
+		}
+	})
+
+	t.Run("off by default", func(t *testing.T) {
+		_, b := decode(RequestMsg{Type: "request", Method: "daily", ID: "r3", From: 10000, To: 20000})
+		if bytes.Contains(b, []byte(`"skeleton"`)) {
+			t.Errorf("未请求骨架时不应出现 skeleton 字段: %s", b)
+		}
+	})
+}
+
+// TestDailySkeletons_EmptySkipsQuota 窗口内只有 assistant 消息的线骨架为
+// 空（active 判定含 assistant），不应消耗 --skeleton-limit 名额——名额要
+// 顺延给排序靠后但有用户消息的线。
+func TestDailySkeletons_EmptySkipsQuota(t *testing.T) {
+	database := setupDBWithData(t, func(wdb *sql.DB) {
+		wdb.Exec(`INSERT INTO project (id, worktree, vcs, name, time_created, time_updated)
+			VALUES ('global', '/g', '', 'global', 1, 1000)`)
+		// s-assist 消息数最多（2 条 assistant）却无用户消息：排序第一、骨架为空。
+		dailyInsertSession(wdb, "s-assist", "global", "只有AI说话", 500, 15000, 0)
+		dailyInsertMessage(wdb, "a1", "s-assist", "assistant", "回应一", 11000)
+		dailyInsertMessage(wdb, "a2", "s-assist", "assistant", "回应二", 12000)
+		dailyInsertSession(wdb, "s1", "global", "有用户消息", 500, 13000, 0)
+		dailyInsertMessage(wdb, "m1", "s1", "user", "骨架素材", 13000)
+	})
+	defer database.Close()
+	sm := NewStateManager(database)
+
+	buf := &bytes.Buffer{}
+	cl := &clientConn{enc: json.NewEncoder(buf)}
+	sm.handleRequestMsg(cl, RequestMsg{Type: "request", Method: "daily", ID: "r1", From: 10000, To: 20000, Skeletons: true, SkeletonLimit: 1})
+	var resp ResponseMsg
+	if err := json.Unmarshal(buf.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, buf.String())
+	}
+	if !resp.Ok {
+		t.Fatalf("ok=false: %s", resp.Error)
+	}
+	var withSkeleton []string
+	for _, p := range resp.Daily.Projects {
+		for _, s := range p.ActiveSessions {
+			if len(s.Skeleton) > 0 {
+				withSkeleton = append(withSkeleton, s.SessionID)
+			}
+		}
+	}
+	if len(withSkeleton) != 1 || withSkeleton[0] != "s1" {
+		t.Errorf("空骨架不应占名额：名额应顺延到 s1, got %v", withSkeleton)
+	}
+}
+
 // TestHandleRequest_Daily 验证参数校验与正常应答走 wire 通道。
 func TestHandleRequest_Daily(t *testing.T) {
 	database := setupDBWithData(t, func(wdb *sql.DB) {

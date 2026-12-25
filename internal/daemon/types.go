@@ -3,6 +3,8 @@ package daemon
 
 import (
 	"time"
+
+	"github.com/tomasWade/octl/internal/types"
 )
 
 // SessionStatus represents the runtime status of an opencode session.
@@ -119,11 +121,22 @@ type RequestMsg struct {
 	Method    string `json:"method"`
 	ID        string `json:"id"`
 	SessionID string `json:"sessionId,omitempty"`
-	// From / To 仅对 "daily" / "report" 方法有效：时间窗口 [From, To)，unix 毫秒。
+	// From / To 仅对 "daily" / "find" 方法有效：时间窗口 [From, To)，unix
+	// 毫秒；0 = 不限（find 侧）。
 	From int64 `json:"from,omitempty"`
 	To   int64 `json:"to,omitempty"`
-	// Dir 仅对 "report" 方法有效：底片输出目录覆盖（空 = 默认目录）。
-	Dir string `json:"dir,omitempty"`
+	// Skeletons / SkeletonLimit 仅对 "daily" 方法有效：为活跃 session 附带
+	// 用户消息骨架；Limit<=0 表示全部（不做名额截断）。
+	Skeletons     bool `json:"skeletons,omitempty"`
+	SkeletonLimit int  `json:"skeletonLimit,omitempty"`
+	// Contains / Role / Title / Project / Limit 仅对 "find" 方法有效：
+	// 部件文本子串、角色过滤（user|assistant）、标题子串、精确 project id
+	// 与返回 session 数上限（<=0 = daemon 默认）。
+	Contains string `json:"contains,omitempty"`
+	Role     string `json:"role,omitempty"`
+	Title    string `json:"title,omitempty"`
+	Project  string `json:"project,omitempty"`
+	Limit    int    `json:"limit,omitempty"`
 }
 
 // ResponseMsg is sent by the daemon in response to a RequestMsg.
@@ -136,19 +149,8 @@ type ResponseMsg struct {
 	Projects []SidebarProject    `json:"projects,omitempty"`
 	Messages []MessagePart       `json:"messages,omitempty"`
 	Daily    *DailyDigest        `json:"daily,omitempty"`
-	Report   *ReportResult       `json:"report,omitempty"`
+	Find     []FindSessionResult `json:"find,omitempty"`
 	Archive  []ArchiveSessionRef `json:"archive,omitempty"` // "archiveSessions"：影子库全量引用（含已删线）
-}
-
-// ReportResult 是 "report" 请求的应答体：底片落盘结果（路径 + 统计）。
-type ReportResult struct {
-	Path     string `json:"path"`
-	From     int64  `json:"from"`
-	To       int64  `json:"to"`
-	Active   int    `json:"active"`
-	New      int    `json:"new"`
-	Archived int    `json:"archived"`
-	Sessions int    `json:"sessions"`
 }
 
 // ---------------------------------------------------------------------------
@@ -206,6 +208,11 @@ type DailySession struct {
 	// 但窗口内仍有消息两种情形）。DeletedAtMs 是删除时刻（unix ms）。
 	Deleted     bool  `json:"deleted,omitempty"`
 	DeletedAtMs int64 `json:"deletedAtMs,omitempty"`
+	// Skeleton 是该 session 在窗口内的用户消息骨架（仅 daily 请求带
+	// skeletons 时填充；skeletonLimit>0 时按窗口消息数降序取前 N 条线）。
+	// 每条消息的 text 部件按时间序拼接，单部件截 1000 字符、单条消息截
+	// 2000 rune（截断在存储层查询内完成）。
+	Skeleton []types.SkeletonEntry `json:"skeleton,omitempty"`
 }
 
 // DailySessionRef 是摘要中不需要文本素材的 session 引用（新增/归档/僵尸）。
@@ -215,6 +222,27 @@ type DailySessionRef struct {
 	ProjectID    string `json:"projectId"`
 	TimeCreated  int64  `json:"timeCreated"`  // 新增分类时使用
 	LastActivity int64  `json:"lastActivity"` // 僵尸分类时使用（session.time_updated）
+}
+
+// FindSessionResult 是 "find" 请求应答的单条 session 命中：内容检索的
+// session 级汇总。消费方拿 SessionID 走 "messages" 请求深入原文。
+type FindSessionResult struct {
+	SessionID string `json:"sessionId"`
+	Title     string `json:"title"`
+	ProjectID string `json:"projectId"`
+	// Deleted / DeletedAtMs：影子库口径的删除标记（find 覆盖全史含已删线）。
+	Deleted     bool  `json:"deleted,omitempty"`
+	DeletedAtMs int64 `json:"deletedAtMs,omitempty"`
+	// MatchCount 是该 session 内命中内容条件的部件数；仅标题检索
+	// （Contains 为空）没有部件级命中，恒为 0。First/LastMatchMs 是
+	// 命中部件的首末时间（仅标题检索时为该线镜像部件的首末时间，
+	// 即活动时段）。
+	MatchCount   int   `json:"matchCount"`
+	FirstMatchMs int64 `json:"firstMatchMs"`
+	LastMatchMs  int64 `json:"lastMatchMs"`
+	// Snippet 是首处命中的上下文片段（~200 rune，超长加省略号），便于
+	// 消费方在不二次请求的情况下判断相关性。
+	Snippet string `json:"snippet,omitempty"`
 }
 
 // MessagePart represents a single text part of a session message, used in

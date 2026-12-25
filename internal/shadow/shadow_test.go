@@ -462,3 +462,171 @@ func pragmaAutoVacuum(t *testing.T, path string) int {
 	}
 	return mode
 }
+
+// TestFindSessions 覆盖内容检索：关键词命中（LIKE ASCII 大小写不敏感）、
+// 角色/窗口/标题/project 过滤、limit、删除标记、LIKE 通配符字面转义、
+// 片段内容。
+func TestFindSessions(t *testing.T) {
+	d := openTestDB(t)
+	if err := d.UpsertSessions([]SessionRow{
+		{ID: "s1", Title: "主线 octl", ProjectID: "p", CreatedMs: 1000, UpdatedMs: 5000},
+		{ID: "s2", Title: "旁线", ProjectID: "p", CreatedMs: 1000, UpdatedMs: 5000},
+		{ID: "s3", Title: "另一项目", ProjectID: "q", CreatedMs: 1000, UpdatedMs: 5000},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.MarkDeleted([]string{"s2"}, 6000); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertMessages([]MessageRow{
+		{ID: "m1", SessionID: "s1", Role: "user", CreatedMs: 1100},
+		{ID: "m2", SessionID: "s1", Role: "assistant", CreatedMs: 1200},
+		{ID: "m3", SessionID: "s2", Role: "user", CreatedMs: 1100},
+		{ID: "m4", SessionID: "s3", Role: "user", CreatedMs: 1100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.UpsertParts([]PartRow{
+		{ID: "m1-p", MessageID: "m1", SessionID: "s1", Kind: "text", Text: "请查一下 TosPut 的用法", CreatedMs: 1100},
+		{ID: "m2-p", MessageID: "m2", SessionID: "s1", Kind: "reasoning", Text: "用户提到 tosput 上传，需确认", CreatedMs: 1200},
+		{ID: "m3-p", MessageID: "m3", SessionID: "s2", Kind: "text", Text: "100% 完成了吗", CreatedMs: 1100},
+		{ID: "m4-p", MessageID: "m4", SessionID: "s3", Kind: "text", Text: "TosPut 再次出现", CreatedMs: 1100},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("contains matches ascii case-insensitive", func(t *testing.T) {
+		hits, err := d.FindSessions(FindQuery{Contains: "TosPut"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 2 {
+			t.Fatalf("hits = %d, want 2（s1 两处 + s3 一处）: %+v", len(hits), hits)
+		}
+		// 排序按命中数降序：s1（2 处）在前。
+		if hits[0].SessionID != "s1" || hits[0].MatchCount != 2 {
+			t.Errorf("hit[0] = %+v, want s1 x2", hits[0])
+		}
+		if hits[0].FirstMatchMs != 1100 || hits[0].LastMatchMs != 1200 {
+			t.Errorf("s1 窗口 = [%d, %d], want [1100, 1200]", hits[0].FirstMatchMs, hits[0].LastMatchMs)
+		}
+		if !strings.Contains(hits[0].Snippet, "TosPut") {
+			t.Errorf("snippet 缺关键词: %q", hits[0].Snippet)
+		}
+	})
+
+	t.Run("role filter", func(t *testing.T) {
+		hits, err := d.FindSessions(FindQuery{Contains: "TosPut", Role: "assistant"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 1 || hits[0].SessionID != "s1" || hits[0].MatchCount != 1 {
+			t.Fatalf("hits = %+v, want s1 x1（仅 assistant）", hits)
+		}
+	})
+
+	t.Run("window filter", func(t *testing.T) {
+		// 窗口 [1150, 5000)：s1 只剩 1200 一处命中；s3 的 1100 在窗外，
+		// 整线出局。
+		hits, err := d.FindSessions(FindQuery{Contains: "TosPut", From: 1150, To: 5000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 1 || hits[0].SessionID != "s1" {
+			t.Fatalf("hits = %+v, want s1 only", hits)
+		}
+		if hits[0].MatchCount != 1 || hits[0].FirstMatchMs != 1200 {
+			t.Errorf("s1 应只剩 1200 一处: %+v", hits[0])
+		}
+	})
+
+	t.Run("project filter", func(t *testing.T) {
+		hits, err := d.FindSessions(FindQuery{Contains: "TosPut", ProjectID: "q"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 1 || hits[0].SessionID != "s3" {
+			t.Fatalf("hits = %+v, want s3 only", hits)
+		}
+	})
+
+	t.Run("title filter without contains", func(t *testing.T) {
+		hits, err := d.FindSessions(FindQuery{Title: "OCTL"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 1 || hits[0].SessionID != "s1" {
+			t.Fatalf("hits = %+v, want s1 only（标题 LIKE 大小写不敏感）", hits)
+		}
+		// 仅标题检索没有部件级命中：MatchCount 恒 0（否则会是部件总数）。
+		if hits[0].MatchCount != 0 {
+			t.Errorf("title-only MatchCount = %d, want 0", hits[0].MatchCount)
+		}
+	})
+
+	t.Run("limit caps sessions", func(t *testing.T) {
+		hits, err := d.FindSessions(FindQuery{Contains: "TosPut", Limit: 1})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 1 || hits[0].SessionID != "s1" {
+			t.Fatalf("hits = %+v, want s1 only", hits)
+		}
+	})
+
+	t.Run("deleted marker preserved", func(t *testing.T) {
+		hits, err := d.FindSessions(FindQuery{Contains: "完成"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 1 || hits[0].SessionID != "s2" {
+			t.Fatalf("hits = %+v, want s2", hits)
+		}
+		if !hits[0].Deleted || hits[0].DeletedAtMs != 6000 {
+			t.Errorf("删除标记丢失: %+v", hits[0])
+		}
+	})
+
+	t.Run("like wildcards are literal", func(t *testing.T) {
+		// % 只应命中字面 "100%"，不得当通配符匹配全部。
+		hits, err := d.FindSessions(FindQuery{Contains: "100%"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 1 || hits[0].SessionID != "s2" {
+			t.Fatalf("hits = %+v, want s2 only（%% 转义为字面）", hits)
+		}
+	})
+
+	t.Run("no match", func(t *testing.T) {
+		hits, err := d.FindSessions(FindQuery{Contains: "不存在的词"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("hits = %+v, want empty", hits)
+		}
+	})
+}
+
+// TestCutSnippet 验证片段截取：短文原样、长文带省略号且覆盖命中点前后文。
+func TestCutSnippet(t *testing.T) {
+	if got := cutSnippet("短文本", "短"); got != "短文本" {
+		t.Errorf("短文应原样返回, got %q", got)
+	}
+	prefix := strings.Repeat("前", snippetBackRunes+80)
+	keyword := "关键词"
+	suffix := strings.Repeat("后", 200) // 总长超出 snippetRunes，两端均越界
+	long := prefix + keyword + suffix
+	got := cutSnippet(long, keyword)
+	gr := []rune(got)
+	if !strings.HasPrefix(got, "…") || !strings.HasSuffix(got, "…") {
+		t.Errorf("长文片段两端应有省略号: %q", got)
+	}
+	if len(gr) > snippetRunes+2 {
+		t.Errorf("片段超长: %d runes", len(gr))
+	}
+	if !strings.Contains(got, keyword) {
+		t.Errorf("片段应包含关键词: %q", got)
+	}
+}

@@ -23,9 +23,9 @@
        │ wire 协议         │ wire 协议
 ┌──────▼──────┐   ┌───────▼────────┐
 │ octl TUI    │   │ octl query/    │
-│ (Manage/    │   │ report/delete/ │
-│  Favorites/ │   │ create/fork/   │
-│  Help)      │   │ send/purge CLI │
+│ (Manage/    │   │ delete/create/ │
+│  Favorites/ │   │ fork/send/     │
+│  Help)      │   │ purge CLI      │
 └─────────────┘   └────────────────┘
 ```
 
@@ -85,7 +85,7 @@ DB 同步（30s）：保留 v1 的接管/豁免规则（PERMISSION/ERROR 豁免 
 ## Wire 协议（Unix socket，JSON Lines）
 
 - 客户端 → daemon：`subscribe`（channels: snapshot/view/query）、`ping`、
-  `request`（snapshot | listSessions | messages | daily | report）、
+  `request`（snapshot | listSessions | messages | daily | find）、
   `action`（delete | export | create | fork | send | favorite | unfavorite |
   purge | **permissionReply**）
 - daemon → 客户端：`subscribed`、`view`、`pong`、`response`、`progress`、`result`

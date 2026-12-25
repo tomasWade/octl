@@ -36,18 +36,16 @@ func TestMainUsage_ListsAllSubcommands(t *testing.T) {
 		"octl fork [flags]",
 		"octl send [flags]",
 		"octl purge [flags]", // 影子库真删除出口
-		// query 方法枚举与 query 子命令说明各出现一次 daily
-		"octl query [flags]     One-shot daemon query: snaps | sessions | messages <id> | daily",
-		"Methods: snaps | sessions | messages <sessionId> | daily",
-		"octl report [flags]    Write the daily raw digest (daily factual base)",
-		"octl report [--date <day> | --from <t> [--to <t>]] [--dir <path>]",
+		// query 方法枚举与 query 子命令说明各出现一次 daily 与 find
+		"octl query [flags]     One-shot daemon query: snaps | sessions | messages <id> | daily | find",
+		"Methods: snaps | sessions | messages <sessionId> | daily | find",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("主帮助缺少 %q:\n%s", want, out)
 		}
 	}
-	// install/plugins 子命令已随插件体系整体移除，帮助里不应再出现。
-	for _, banned := range []string{"install", "plugins", "omarchy", "sidebar"} {
+	// install/plugins/report 子命令已移除，帮助里不应再出现。
+	for _, banned := range []string{"install", "plugins", "omarchy", "sidebar", "report"} {
 		if strings.Contains(strings.ToLower(out), banned) {
 			t.Errorf("主帮助不应再包含 %q:\n%s", banned, out)
 		}

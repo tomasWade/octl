@@ -58,8 +58,15 @@ func runQuery(args []string) int {
 	nums := fs.String("nums", "0", "message selector (messages only): 0 / 1,3,-1 / 3-5 / all")
 	userOnly := fs.Bool("user-only", false, "messages only: keep user messages only (skeleton of topics)")
 	dateStr := fs.String("date", "", "daily only: single day, e.g. 2026-09-04 (local timezone)")
-	fromStr := fs.String("from", "", "daily only: window start, e.g. 2026-09-01 or 2026-09-01T14:00")
-	toStr := fs.String("to", "", "daily only: window end (exclusive), defaults to now")
+	fromStr := fs.String("from", "", "daily/find only: window start, e.g. 2026-09-01 or 2026-09-01T14:00")
+	toStr := fs.String("to", "", "daily/find only: window end (exclusive), defaults to now")
+	skeletons := fs.Bool("skeletons", false, "daily only: attach per-session user-message skeletons")
+	skeletonLimit := fs.Int("skeleton-limit", 0, "daily only: cap skeletons to top-N sessions by message count (0 = all)")
+	contains := fs.String("contains", "", "find only: substring to search in message parts (text/reasoning)")
+	role := fs.String("role", "", "find only: filter role (user|assistant)")
+	title := fs.String("title", "", "find only: session title substring")
+	project := fs.String("project", "", "find only: project id or exact name")
+	limitN := fs.Int("limit", 0, "find only: max sessions returned (default 20)")
 	socketPath := fs.String("socket", "", "daemon Unix socket path (default ~/.local/share/octl/octl.sock)")
 	timeoutSec := fs.Int("timeout", 5, "response timeout in seconds")
 	fs.Usage = func() { printQueryUsage(fs.Output()) }
@@ -82,6 +89,18 @@ func runQuery(args []string) int {
 	}
 	method := positional[0]
 
+	// --skeletons 拉取活跃线的用户骨架，耗时与线数成正比（旧 report 为此
+	// 把默认 timeout 放宽到 30s）；用户显式给了 --timeout 则尊重原值。
+	explicitTimeout := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "timeout" {
+			explicitTimeout = true
+		}
+	})
+	if method == "daily" && *skeletons && !explicitTimeout {
+		timeout = 30 * time.Second
+	}
+
 	maxPositional := 1
 	if method == "messages" {
 		maxPositional = 2
@@ -103,16 +122,40 @@ func runQuery(args []string) int {
 		fmt.Fprintln(os.Stderr, "--nums/--user-only 仅对 messages 方法有效")
 		return queryExitUsage
 	}
-	// --date/--from/--to 仅对 daily 有意义，同上。
-	dailyFlagSet := false
+	// --date 仅 daily；--from/--to 对 daily 与 find 都有意义。
+	dateSet, windowSet := false, false
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
-		case "date", "from", "to":
-			dailyFlagSet = true
+		case "date":
+			dateSet = true
+		case "from", "to":
+			windowSet = true
 		}
 	})
-	if dailyFlagSet && method != "daily" {
-		fmt.Fprintln(os.Stderr, "--date/--from/--to 仅对 daily 方法有效")
+	if dateSet && method != "daily" {
+		fmt.Fprintln(os.Stderr, "--date 仅对 daily 方法有效")
+		return queryExitUsage
+	}
+	if windowSet && method != "daily" && method != "find" {
+		fmt.Fprintln(os.Stderr, "--from/--to 仅对 daily/find 方法有效")
+		return queryExitUsage
+	}
+	// --skeletons/--skeleton-limit 仅对 daily；find 专属 flags 同理。
+	skelSet, findSet := false, false
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "skeletons", "skeleton-limit":
+			skelSet = true
+		case "contains", "role", "title", "project", "limit":
+			findSet = true
+		}
+	})
+	if skelSet && method != "daily" {
+		fmt.Fprintln(os.Stderr, "--skeletons/--skeleton-limit 仅对 daily 方法有效")
+		return queryExitUsage
+	}
+	if findSet && method != "find" {
+		fmt.Fprintln(os.Stderr, "--contains/--role/--title/--project/--limit 仅对 find 方法有效")
 		return queryExitUsage
 	}
 
@@ -128,9 +171,11 @@ func runQuery(args []string) int {
 		}
 		return runQueryMessages(*socketPath, timeout, *asJSON, *nums, *userOnly, sessionArg)
 	case "daily":
-		return runQueryDaily(*socketPath, timeout, *asJSON, *dateStr, *fromStr, *toStr)
+		return runQueryDaily(*socketPath, timeout, *asJSON, *dateStr, *fromStr, *toStr, *skeletons, *skeletonLimit)
+	case "find":
+		return runQueryFind(*socketPath, timeout, *asJSON, *contains, *role, *title, *project, *fromStr, *toStr, *limitN)
 	default:
-		fmt.Fprintf(os.Stderr, "未知方法 %q（可用：snaps | sessions | messages | daily）\n", method)
+		fmt.Fprintf(os.Stderr, "未知方法 %q（可用：snaps | sessions | messages | daily | find）\n", method)
 		return queryExitUsage
 	}
 }
@@ -138,7 +183,12 @@ func runQuery(args []string) int {
 // reorderQueryArgs 把 "method 在前、flags 在后" 的参数序列分离重组成
 // 标准flag 包可解析的形式（flags 在前、位置参数在后）。
 func reorderQueryArgs(args []string) (flags, positional []string) {
-	return reorderArgs(args, map[string]bool{"nums": true, "socket": true, "timeout": true, "date": true, "from": true, "to": true})
+	return reorderArgs(args, map[string]bool{
+		"nums": true, "socket": true, "timeout": true,
+		"date": true, "from": true, "to": true,
+		"skeleton-limit": true,
+		"contains":       true, "role": true, "title": true, "project": true, "limit": true,
+	})
 }
 
 // reorderArgs 是 reorderQueryArgs 的通用版本：valueFlags 列出所有"需要值"
@@ -346,14 +396,15 @@ func parseDailyWindow(dateStr, fromStr, toStr string, now time.Time) (from, to i
 }
 
 // runQueryDaily 查询时间窗口内的活动聚合（新增/活跃/归档/僵尸/卡住 +
-// 摘要素材），供 CLI 展示与日报 skill 消费。
-func runQueryDaily(socketPath string, timeout time.Duration, asJSON bool, dateStr, fromStr, toStr string) int {
+// 摘要素材），--skeletons 时附带用户消息骨架（底片机制的 stdout 替代：
+// 要文件就 `octl query daily --json --skeletons > day.md`）。
+func runQueryDaily(socketPath string, timeout time.Duration, asJSON bool, dateStr, fromStr, toStr string, skeletons bool, skeletonLimit int) int {
 	from, to, err := parseDailyWindow(dateStr, fromStr, toStr, time.Now())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "octl query: %v\n", err)
 		return queryExitUsage
 	}
-	resp, err := daemon.QueryDaily(socketPath, from, to, timeout)
+	resp, err := daemon.QueryDaily(socketPath, from, to, skeletons, skeletonLimit, timeout)
 	if err != nil {
 		return queryFatal(err)
 	}
@@ -368,6 +419,107 @@ func runQueryDaily(socketPath string, timeout time.Duration, asJSON bool, dateSt
 	}
 	renderDaily(os.Stdout, resp.Daily)
 	return queryExitOK
+}
+
+// ---------------------------------------------------------------------------
+// find：内容检索（session 级汇总，数据源为影子库全史含已删线）
+// ---------------------------------------------------------------------------
+
+// runQueryFind 按内容/标题检索 session。contains/title 至少一个；窗口
+// 过滤命中消息的时间（--from/--to，语义与 daily 一致：只给 --to 无效）。
+func runQueryFind(socketPath string, timeout time.Duration, asJSON bool, contains, role, title, project, fromStr, toStr string, limitN int) int {
+	if strings.TrimSpace(contains) == "" && strings.TrimSpace(title) == "" {
+		fmt.Fprintln(os.Stderr, "find 需要 --contains 或 --title 至少一个")
+		return queryExitUsage
+	}
+	switch role {
+	case "", "user", "assistant":
+	default:
+		fmt.Fprintf(os.Stderr, "--role 仅支持 user|assistant，得到 %q\n", role)
+		return queryExitUsage
+	}
+	from, to, err := parseFindWindow(fromStr, toStr)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "octl query: %v\n", err)
+		return queryExitUsage
+	}
+	resp, err := daemon.QueryFind(socketPath, contains, role, title, project, from, to, limitN, timeout)
+	if err != nil {
+		return queryFatal(err)
+	}
+	if !resp.Ok {
+		return queryFatal(errors.New(resp.Error))
+	}
+	if asJSON {
+		return printQueryJSON(resp)
+	}
+	if resp.Find == nil {
+		return queryFatal(errors.New("daemon 应答缺少 find 数据"))
+	}
+	renderFind(os.Stdout, resp.Find)
+	return queryExitOK
+}
+
+// parseFindWindow 把 --from/--to 解析为 [from, to) 毫秒窗口：两者都空 =
+// 不限窗口（0, 0）；只给 --to 无效；--from 单独使用时 --to = 当前时刻。
+func parseFindWindow(fromStr, toStr string) (from, to int64, err error) {
+	hasFrom := strings.TrimSpace(fromStr) != ""
+	hasTo := strings.TrimSpace(toStr) != ""
+	if hasTo && !hasFrom {
+		return 0, 0, fmt.Errorf("--to 需要与 --from 搭配使用")
+	}
+	if !hasFrom {
+		return 0, 0, nil
+	}
+	fromT, perr := parseDailyTime(fromStr)
+	if perr != nil {
+		return 0, 0, perr
+	}
+	from = fromT.UnixMilli()
+	to = time.Now().UnixMilli()
+	if hasTo {
+		toT, perr := parseDailyTime(toStr)
+		if perr != nil {
+			return 0, 0, perr
+		}
+		to = toT.UnixMilli()
+	}
+	if from >= to {
+		return 0, 0, fmt.Errorf("--from 必须早于 --to")
+	}
+	return from, to, nil
+}
+
+// renderFind 渲染人类可读的 find 结果：每条命中两行（定位行 + 片段行）。
+func renderFind(w io.Writer, hits []daemon.FindSessionResult) {
+	if len(hits) == 0 {
+		fmt.Fprintln(w, queryDim.Render("(no matches)"))
+		return
+	}
+	for _, h := range hits {
+		mark := ""
+		if h.Deleted {
+			mark = " [deleted]"
+		}
+		fmt.Fprintf(w, "%s  %s%s\n",
+			queryTitleStyle.Render(displaySessionID(h.SessionID)),
+			ansi.Truncate(h.Title, 40, "…"),
+			queryDim.Render(mark))
+		if h.MatchCount > 0 {
+			fmt.Fprintf(w, "    %s  %s ~ %s\n",
+				queryDim.Render(fmt.Sprintf("%d hits", h.MatchCount)),
+				dailyTimeLabel(h.FirstMatchMs, true),
+				dailyTimeLabel(h.LastMatchMs, true))
+		} else {
+			// 仅标题检索无部件级命中：不显示 hits 计数，只给活动时段。
+			fmt.Fprintf(w, "    %s ~ %s\n",
+				dailyTimeLabel(h.FirstMatchMs, true),
+				dailyTimeLabel(h.LastMatchMs, true))
+		}
+		if h.Snippet != "" {
+			fmt.Fprintf(w, "    %s\n", queryDim.Render(queryDailyExcerpt(h.Snippet)))
+		}
+	}
 }
 
 // dailyTimeLabel 渲染窗口内时间点：单日窗口显示 HH:MM，跨日窗口带日期。
@@ -910,16 +1062,24 @@ Methods:
   sessions                project/session 树（含 root 聚合状态）
   messages <sessionId>    对话内容；sessionId 模糊匹配（不区分大小写子串，唯一命中才执行）
   daily                   时间窗口内的活动聚合（新增/活跃/归档/僵尸/卡住 + 摘要素材）
+  find                    内容检索：在影子库全史（含已删线）中按关键词/标题定位 session
 
 Flags:
-  --json            输出完整 JSON（stdout 纯 JSON，供 jq 等脚本消费）
-  --nums <spec>     仅 messages：消息选择器（默认 0）
-  --user-only       仅 messages：只保留用户消息（主题骨架），先过滤再按 --nums 选择
-  --date <day>      仅 daily：单个自然日（本地时区），如 2026-09-04
-  --from <time>     仅 daily：窗口起点，如 2026-09-01 或 2026-09-01T14:00
-  --to <time>       仅 daily：窗口终点（不含），缺省为当前时刻
-  --socket <path>   daemon socket 路径（默认 ~/.local/share/octl/octl.sock）
-  --timeout <sec>   响应超时秒数（默认 5）
+  --json               输出完整 JSON（stdout 纯 JSON，供 jq 等脚本消费）
+  --nums <spec>        仅 messages：消息选择器（默认 0）
+  --user-only          仅 messages：只保留用户消息（主题骨架），先过滤再按 --nums 选择
+  --date <day>         仅 daily：单个自然日（本地时区），如 2026-09-04
+  --from <time>        仅 daily/find：窗口起点，如 2026-09-01 或 2026-09-01T14:00
+  --to <time>          仅 daily/find：窗口终点（不含），缺省为当前时刻
+  --skeletons          仅 daily：附带各活跃线的用户消息骨架（默认超时放宽 30s）
+  --skeleton-limit <n> 仅 daily：骨架只取消息数前 N 条线（0 = 全部）
+  --contains <text>    仅 find：在消息正文（text/reasoning）中检索子串
+  --role <role>        仅 find：过滤角色 user|assistant
+  --title <text>       仅 find：session 标题子串
+  --project <id|name>  仅 find：限定 project（id 或项目名精确匹配）
+  --limit <n>          仅 find：返回 session 数上限（默认 20）
+  --socket <path>      daemon socket 路径（默认 ~/.local/share/octl/octl.sock）
+  --timeout <sec>      响应超时秒数（默认 5）
 
 --nums 选择器语法：
   单值    1=第一条，0=最后一条，-1=上一条，-2=再上一条
@@ -932,6 +1092,15 @@ daily 窗口语义：
   只给 --to 不行（缺 --from）；--from 可单独使用（--to=now）
   时间格式：2026-09-04 / 2026-09-04T14:00 / 2026-09-04 14:00（本地时区）
 
+find 语义：
+  在影子库全史（含已删线，命中带 [deleted] 标记）的 text/reasoning 部件
+  上做子串检索，聚合到 session 级：命中数、首末命中时间、首处命中片段。
+  --contains 与 --title 至少一个；窗口过滤命中消息的时间；结果按命中数
+  降序。仅 --title 检索（不带 --contains）无部件级命中：matchCount 恒 0，
+  结果按末次活动时间降序。深读原文：拿 sessionId 走
+  `+"`octl query messages <id> --nums`"+`。
+  数据源是影子库镜像（回合结束即镜像，最坏滞后约 5 分钟）。
+
 示例：
   octl query snaps
   octl query snaps --json | jq '.states[] | select(.status=="BUSY")'
@@ -942,6 +1111,10 @@ daily 窗口语义：
   octl query daily                        # 今天
   octl query daily --date 2026-09-04      # 指定某天
   octl query daily --from 2026-08-31      # 8-31 至今
+  octl query daily --json --skeletons > day.md          # 底片替代：骨架落盘自行重定向
+  octl query find --contains TosPut                     # 全史内容检索
+  octl query find --contains 报错 --role assistant --from 2026-12-20
+  octl query find --title octl --project octl --limit 5
 
 退出码：0 成功；1 运行错误（daemon 未运行/超时/查询失败）；2 用法错误
 `)

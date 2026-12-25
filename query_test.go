@@ -437,7 +437,7 @@ func TestPrintQueryUsage_UserOnly(t *testing.T) {
 	printQueryUsage(&b)
 	out := b.String()
 	for _, want := range []string{
-		"--user-only       仅 messages：只保留用户消息（主题骨架）",
+		"--user-only          仅 messages：只保留用户消息（主题骨架）",
 		"octl query messages ses_5V1N --user-only --nums all",
 	} {
 		if !strings.Contains(out, want) {
@@ -446,8 +446,8 @@ func TestPrintQueryUsage_UserOnly(t *testing.T) {
 	}
 }
 
-// TestPrintQueryUsage_Daily query 帮助必须完整覆盖 daily：方法行、三个
-// 窗口 flag、窗口语义段与示例，防止只加方法不更新帮助的回归。
+// TestPrintQueryUsage_Daily query 帮助必须完整覆盖 daily：方法行、窗口
+// flag、骨架 flag、窗口语义段与示例，防止只加方法不更新帮助的回归。
 func TestPrintQueryUsage_Daily(t *testing.T) {
 	var b strings.Builder
 	printQueryUsage(&b)
@@ -455,15 +455,43 @@ func TestPrintQueryUsage_Daily(t *testing.T) {
 
 	for _, want := range []string{
 		"daily                   时间窗口内的活动聚合",
-		"--date <day>      仅 daily：单个自然日",
-		"--from <time>     仅 daily：窗口起点",
-		"--to <time>       仅 daily：窗口终点（不含），缺省为当前时刻",
+		"--date <day>         仅 daily：单个自然日",
+		"--from <time>        仅 daily/find：窗口起点",
+		"--to <time>          仅 daily/find：窗口终点（不含），缺省为当前时刻",
+		"--skeletons          仅 daily：附带各活跃线的用户消息骨架",
+		"--skeleton-limit <n> 仅 daily：骨架只取消息数前 N 条线（0 = 全部）",
 		"daily 窗口语义：",
 		"--date 与 --from/--to 互斥",
 		"时间格式：2026-09-04 / 2026-09-04T14:00 / 2026-09-04 14:00（本地时区）",
 		"octl query daily                        # 今天",
 		"octl query daily --date 2026-09-04      # 指定某天",
 		"octl query daily --from 2026-08-31      # 8-31 至今",
+		"octl query daily --json --skeletons > day.md",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("query 帮助缺少 %q:\n%s", want, out)
+		}
+	}
+}
+
+// TestPrintQueryUsage_Find query 帮助必须完整覆盖 find：方法行、专属
+// flags、语义段与示例。
+func TestPrintQueryUsage_Find(t *testing.T) {
+	var b strings.Builder
+	printQueryUsage(&b)
+	out := b.String()
+
+	for _, want := range []string{
+		"find                    内容检索",
+		"--contains <text>    仅 find：在消息正文（text/reasoning）中检索子串",
+		"--role <role>        仅 find：过滤角色 user|assistant",
+		"--title <text>       仅 find：session 标题子串",
+		"--project <id|name>  仅 find：限定 project（id 或项目名精确匹配）",
+		"--limit <n>          仅 find：返回 session 数上限（默认 20）",
+		"find 语义：",
+		"octl query find --contains TosPut",
+		"octl query find --contains 报错 --role assistant --from 2026-12-20",
+		"octl query find --title octl --project octl --limit 5",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("query 帮助缺少 %q:\n%s", want, out)

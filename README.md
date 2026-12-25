@@ -17,7 +17,7 @@ octl 让你在单个终端里总览本机全部 opencode 会话：谁在跑、�
 - **📡 直连 opencode v2 共享 server** — daemon 自动发现本机的 opencode 后台服务（`service.json`），订阅实时事件流：BUSY / IDLE / RETRY / ERROR / PERMISSION（等待权限或 agent 提问）/ ARCHIVED 秒级刷新，无需任何插件
 - **🟡 远程批权限（v2 新能力）** — agent 等待工具权限时，在 TUI 里按 `a` 即可远程批准（`once`）、按 `A` 拒绝——人不在那台终端前也能放行，agent 不用等
 - **🖥 终端 TUI 管理台** — project / session 树形视图，多选批量删除 / 导出、收藏（★ 持久化）、新建 / fork / 发消息，全部经 daemon 走 opencode CLI
-- **📅 日报底片** — `octl report` 按需落盘机械事实层（活跃线 + 用户消息骨架），供 skill / agent 做叙事总结（消费方示例：[examples/skills](examples/skills/六耳/SKILL.md)）；被删 session 的全史由影子库保全
+- **🔍 内容检索与用户骨架** — `octl query find` 在影子库全史（含已删线）中按关键词/标题定位 session；`octl query daily --skeletons` 输出活跃线 + 用户消息骨架（stdout + 重定向即文件），供 skill / agent 做叙事总结（消费方示例：[examples/skills](examples/skills/六耳/SKILL.md)）；被删 session 的全史由影子库保全
 - **🔒 安全** — SQLite 以 `?mode=ro` 只读打开；删除走 `opencode session delete`（v2 server 内置级联），不直接写库
 
 ## 🚀 快速上手
@@ -77,23 +77,12 @@ octl                                                # 打开 TUI
 </details>
 
 <details>
-<summary><code>octl report</code> — <code>daily/2026-09-05.raw.md</code> 日报底片</summary>
+<summary><code>octl query find</code> — 内容检索（影子库全史，含已删线）</summary>
 
-```markdown
-<!-- stats: {"from":1757068800000,"to":1757155200000,"projects":1,"active":6,"messages":87} -->
-# 2026-09-05
-
-## myproj
-
-### 重构认证模块 (ses_abc123def)
-- messages: 42 | window: 09:12–18:40 | cost: $1.24
-- 首条: 把认证中间件拆成独立模块，先看现有依赖…
-- 末条: 已完成拆分，全部测试通过…
-
-#### 用户消息骨架
-- 09:12 把认证中间件拆成独立模块，先看现有依赖
-- 10:40 中间件拆完了，补 e2e 测试
-- 16:05 CI 挂了一个用例，看一下
+```text
+ses_abc123def  重构认证模块
+    2 hits  09-05 09:12 ~ 09-05 16:05
+    认证中间件拆成独立模块…（首处命中片段）
 ```
 
 </details>
@@ -105,7 +94,7 @@ octl 分为 **daemon** 和 **TUI / CLI** 两类进程：所有数据读取、状
 ```
 opencode v2 共享 server ──SSE 事件流 + REST──▶ octl daemon ◀──只读── SQLite
                                                   │ ViewMsg（Unix socket）
-                                          octl TUI │ octl query / report / delete / …
+                                          octl TUI │ octl query / delete / …
 ```
 
 daemon 的实时层直订 opencode v2 server 的事件流（`session.execution.*`、`permission.*`、`form.*` 等 21 类白名单事件）；内容层（会话树、消息、日报骨架）从 SQLite（v2 schema）只读；两者互补，server 不在跑时内容层照常工作。
@@ -137,7 +126,7 @@ TUI 启动时连接 `~/.local/share/octl/octl.sock`。daemon 未运行时 TUI �
 | `--refresh-time` | `5` | 已废弃；刷新由 daemon 推送驱动 |
 | `--retention-days` | `180` | 影子库保留期（天），`0` = 永不过期 |
 
-另有 `query`（一次性查询）、`report`（日报底片）与动作子命令 `delete` / `create` / `fork` / `send` / `purge`（见下文）。
+另有 `query`（一次性查询）与动作子命令 `delete` / `create` / `fork` / `send` / `purge`（见下文）。
 
 ## 命令行查询（octl query）
 
@@ -148,6 +137,7 @@ octl query snaps                          # 所有 session 实时状态（superv
 octl query sessions                       # project/session 树（含 root 聚合状态）
 octl query messages <sessionId>           # 对话内容，sessionId 支持模糊匹配
 octl query daily                          # 时间窗口内的活动聚合（默认今天）
+octl query find --contains 关键词          # 全史内容检索（含已删线）
 ```
 
 默认输出人类可读表格，`--json` 输出完整 JSON 供脚本消费：
@@ -173,6 +163,21 @@ octl query daily --date 2026-09-04        # 某一天
 octl query daily --from 2026-09-01        # 9-01 至今（周报窗口）
 ```
 
+**`daily --skeletons` 用户消息骨架**：为活跃线附带窗口内全部用户消息（每条截 2000 rune），供 skill / agent 做叙事总结——要文件就重定向，octl 不落盘。`--skeleton-limit N` 按窗口消息数降序只取前 N 条线（`0` = 全部，默认；窗口内没有用户消息的线不占名额）；打开时默认超时放宽到 30 秒。
+
+```bash
+octl query daily --json --skeletons > day.md          # 骨架要文件就重定向，octl 不落盘
+octl query daily --json --skeleton-limit 100          # 只取最忙 100 条线的骨架
+```
+
+**`find` 内容检索**：在影子库全史（含已删线，命中带 `[deleted]` 标记）的 text/reasoning 部件上做子串检索（ASCII 大小写不敏感，通配符按字面匹配），聚合到 session 级——命中数、首末命中时间、首处命中片段（~200 rune），按命中数降序。仅 `--title` 检索（不带 `--contains`）没有部件级命中：`matchCount` 恒为 0，结果按末次活动时间降序。`--contains` 与 `--title` 至少一个；`--role user|assistant` 过滤角色；`--project` 限定 project（id 或项目名精确匹配）；`--from/--to` 过滤命中消息时间；`--limit` 默认 20。数据源是影子库镜像（回合结束即镜像，最坏滞后约 5 分钟）；深读原文拿 sessionId 走 `messages`。
+
+```bash
+octl query find --contains TosPut                      # 全史内容检索
+octl query find --contains 报错 --role assistant --from 2026-12-20
+octl query find --title octl --project octl --limit 5
+```
+
 其他 flags：`--socket <path>`、`--timeout <sec>`（默认 5 秒）；`octl query` 不带参数显示完整帮助。
 
 ## 命令行操作（octl delete / create / fork / send）
@@ -195,18 +200,17 @@ octl send <sessionId> <message>   # 向已有 session 发送消息
 - **后台执行**：`create` / `fork` / `send` 后台启动 `opencode run` 后立即返回（result 表示"已启动"），进度用 `octl query snaps` 查看。
 - 通用 flags：`--json`、`--socket <path>`、`--timeout <sec>`（默认 60 秒）。
 
-## 日报底片（octl report）
+## 用户骨架与内容检索（日报 skill 的素材面）
 
-`octl report` 请求 daemon 生成"底片"（机械事实层）并落盘到 `~/.local/share/octl/daily/`，供日报 skill / agent 做叙事总结（消费方示例见 [examples/skills](examples/skills/六耳/SKILL.md)）：
+`octl query daily --skeletons` 输出当日活跃线 + 用户消息骨架（机械事实层，stdout 直返；要文件自行重定向），供日报 skill / agent 做叙事总结（消费方示例见 [examples/skills](examples/skills/六耳/SKILL.md)）。配合 `octl query find` 按内容定位、`octl query messages <id>` 深读原文，构成「骨架当目录、find 当检索、messages 当原文」的三层消费面：
 
 ```bash
-octl report                          # 今天（覆盖写）
-octl report --date 2026-09-04        # 补写某日终版
-octl report --from 2026-09-01        # 范围窗口（文件名取起点日期）
+octl query daily --json --skeletons > day.md          # 一次宽扫（要文件就重定向）
+octl query find --contains 关键词 --role assistant     # 定位"AI 是怎么做的"
+octl query messages <sessionId> --nums 3-5            # 深读那一轮原文
 ```
 
-- **`<date>.raw.md`**：当日活跃 session 的元数据 + 用户消息骨架原文 + 机器可读统计行；整体覆盖（最新即真相）。
-- **删除不失史**：被删 session 的全史由影子库（`~/.local/share/octl/shadow.db`）持续保全——`octl query messages` 对已删线读影子库全史（带 `[deleted]` 标记），`octl query daily` 口径含被删线；真删除唯一出口是 `octl purge`（默认 180 天保留期）。
+- **删除不失史**：被删 session 的全史由影子库（`~/.local/share/octl/shadow.db`）持续保全——`octl query messages` 对已删线读影子库全史（带 `[deleted]` 标记），`octl query daily` / `find` 口径含被删线；真删除唯一出口是 `octl purge`（默认 180 天保留期）。
 
 ## 实时状态守护进程
 
@@ -308,7 +312,7 @@ go test ./...    # 全部单元测试（临时 SQLite + 共享 v2 测试夹具�
 
 ## FAQ
 
-**为什么不用 opencode 自带的 session 列表？** octl 聚合的是*全部 project* 的实时状态——哪些 agent 卡在权限确认、哪些出错了、闲置了多久——并提供批量管理、远程批权限和日报底片；opencode 自带视图只看当前实例，也没有历史回溯。
+**为什么不用 opencode 自带的 session 列表？** octl 聚合的是*全部 project* 的实时状态——哪些 agent 卡在权限确认、哪些出错了、闲置了多久——并提供批量管理、远程批权限、用户骨架输出和全史内容检索；opencode 自带视图只看当前实例，也没有历史回溯。
 
 **daemon 报 "sse subscribe rejected: status 400"？** opencode 升级后事件类型枚举可能变化（如 v2.0 的 `retry.scheduled` 在 v2.2 更名 `session.retry.scheduled`）。错误日志会打印 server 期望的枚举全集，按其更新 `internal/daemon/occlient.go` 的 `sseEventTypes` 白名单即可。
 

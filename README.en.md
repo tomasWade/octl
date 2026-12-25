@@ -17,7 +17,7 @@ octl gives you a single terminal view of every opencode session on your machine:
 - **📡 Direct feed from the opencode v2 shared server** — the daemon auto-discovers the local opencode background service (`service.json`) and subscribes to its live event stream: BUSY / IDLE / RETRY / ERROR / PERMISSION (waiting on a tool approval or an agent question) / ARCHIVED refresh in seconds — no plugins needed
 - **🟡 Remote permission approval (new in v2)** — when an agent waits on a tool permission, press `a` in the TUI to approve (`once`) or `A` to reject, from anywhere; the agent resumes immediately
 - **🖥 Terminal TUI console** — a project/session tree with multi-select batch delete / export, favorites (★ persisted), create / fork / send message — all routed through the daemon via the opencode CLI
-- **📅 Daily raw digest** — `octl report` writes a mechanical fact layer on demand (active lines + user-message skeletons) for skills / agents to narrate (see a full consumer example in [examples/skills](examples/skills/六耳/SKILL.md)); the full history of deleted sessions is preserved by the shadow archive
+- **🔍 Content search & user skeletons** — `octl query find` locates sessions by keyword/title across the shadow archive's full history (deleted lines included); `octl query daily --skeletons` prints active lines + user-message skeletons (stdout + redirect = file), for skills / agents to narrate (see a full consumer example in [examples/skills](examples/skills/六耳/SKILL.md)); the full history of deleted sessions is preserved by the shadow archive
 - **🔒 Safe** — SQLite opened read-only via `?mode=ro`; deletions go through `opencode session delete` (v2 server cascades children natively), never direct DB writes
 
 ## 🚀 Quick Start
@@ -77,23 +77,12 @@ No opencode plugins are needed — the daemon subscribes directly to the opencod
 </details>
 
 <details>
-<summary><code>octl report</code> — the <code>daily/2026-09-05.raw.md</code> digest</summary>
+<summary><code>octl query find</code> — content search (shadow archive full history, deleted lines included)</summary>
 
-```markdown
-<!-- stats: {"from":1757068800000,"to":1757155200000,"projects":1,"active":6,"messages":87} -->
-# 2026-09-05
-
-## myproj
-
-### refactor auth module (ses_abc123def)
-- messages: 42 | window: 09:12–18:40 | cost: $1.24
-- first: Split the auth middleware into its own module, start with the dependencies…
-- last: Split complete, all tests pass…
-
-#### User message skeleton
-- 09:12 Split the auth middleware into its own module, start with the dependencies
-- 10:40 Middleware split done, add e2e tests
-- 16:05 CI broke one case, take a look
+```text
+ses_abc123def  refactor auth module
+    2 hits  09-05 09:12 ~ 09-05 16:05
+    Split the auth middleware into its own module… (first-match snippet)
 ```
 
 </details>
@@ -105,7 +94,7 @@ octl has one **daemon** (the single data center: reads, state derivation, manage
 ```
 opencode v2 shared server ──SSE events + REST──▶ octl daemon ◀──read-only── SQLite
                                                   │ ViewMsg (Unix socket)
-                                          octl TUI │ octl query / report / delete / …
+                                          octl TUI │ octl query / delete / …
 ```
 
 The daemon's live layer subscribes to the opencode v2 server's event stream (`session.execution.*`, `permission.*`, `form.*` — 21 whitelisted types); the content layer (session tree, messages, digest skeletons) reads the SQLite v2 schema read-only. The two complement each other: when the server is down, the content layer keeps working.
@@ -137,7 +126,7 @@ The TUI connects to `~/.local/share/octl/octl.sock`. If the daemon isn't running
 | `--refresh-time` | `5` | Deprecated; refresh is daemon-push driven |
 | `--retention-days` | `180` | Shadow archive retention in days (`0` = keep forever) |
 
-Subcommands: `query`, `report`, and the action commands `delete` / `create` / `fork` / `send` / `purge` (below).
+Subcommands: `query` and the action commands `delete` / `create` / `fork` / `send` / `purge` (below).
 
 ## One-shot queries (octl query)
 
@@ -146,6 +135,7 @@ octl query snaps                          # live status of every session (superv
 octl query sessions                       # project/session tree (with aggregated root status)
 octl query messages <sessionId>           # conversation content; fuzzy session-id match
 octl query daily                          # activity aggregate for a time window (default: today)
+octl query find --contains keyword        # content search over the full history (deleted lines included)
 ```
 
 Add `--json` for machine-readable output. Exit codes: `0` success, `1` runtime error, `2` usage error; stdout carries results only.
@@ -155,6 +145,21 @@ Add `--json` for machine-readable output. Exit codes: `0` success, `1` runtime e
 **`--nums` message selector** (messages only, default `0`): `1`/`2` count from the head, `0` takes the last (default), `-1`/`-2` from the tail, `3-5`/`4--2` ranges (descending auto-swaps), `1,3,-1` comma lists, `all` for the full conversation; out-of-range indexes clamp.
 
 **`daily` windows**: default is today (local calendar day); `--date 2026-09-04` for a single day (mutually exclusive with `--from/--to`); `--from` alone works (`--to` defaults to now); time formats `2026-09-04` / `2026-09-04T14:00` / `2026-09-04 14:00`.
+
+**`daily --skeletons` user-message skeletons**: attaches each active line's window-wide user messages (each capped at 2000 runes) for skills/agents to narrate — redirect to a file yourself, octl never writes one. `--skeleton-limit N` keeps only the top-N busiest lines (0 = all, the default; lines with no user messages in the window don't consume quota); the timeout auto-widens to 30 s while skeletons are on.
+
+```bash
+octl query daily --json --skeletons > day.md          # redirect if you want a file
+octl query daily --json --skeleton-limit 100          # only the 100 busiest lines
+```
+
+**`find` content search**: substring search over text/reasoning parts across the shadow archive's full history (deleted lines included, marked `[deleted]`), aggregated per session — match count, first/last match times, and a first-match snippet (~200 runes), sorted by match count. Title-only searches (no `--contains`) have no part-level matches: `matchCount` is 0 and results sort by last activity. ASCII case-insensitive; wildcard characters match literally. `--contains` / `--title` — at least one required; `--role user|assistant` filters roles; `--project` scopes to a project (id or exact name); `--from/--to` filter match times; `--limit` defaults to 20. The source is the shadow mirror (a finished turn is mirrored promptly, worst-case lag ~5 minutes); follow up with `messages` on a sessionId to read the original text.
+
+```bash
+octl query find --contains TosPut                      # search everything
+octl query find --contains panic --role assistant --from 2026-12-20
+octl query find --title octl --project octl --limit 5
+```
 
 ## Action commands (octl delete / create / fork / send)
 
@@ -170,15 +175,17 @@ octl send <sessionId> <message>   # send a message to an existing session
 - `--dir` defaults to the current directory for `create`; for `fork`/`send` the daemon fills in the session's own working directory (v2's `opencode run` has no `--dir` flag — directories travel via the process working dir).
 - `create`/`fork`/`send` return as soon as the process is started; watch progress with `octl query snaps`.
 
-## Daily digest (octl report)
+## Skeletons & content search (the daily-report material plane)
+
+`octl query daily --skeletons` prints the day's active lines + user-message skeletons (a mechanical fact layer, straight to stdout; redirect if you want a file), for daily-report skills / agents to narrate (a full consumer example: [examples/skills](examples/skills/六耳/SKILL.md)). Together with `octl query find` (locate by content) and `octl query messages <id>` (read the original text), they form a three-layer consumption flow: skeletons as the table of contents, find as the search index, messages as the source.
 
 ```bash
-octl report                          # today (overwrite)
-octl report --date 2026-09-04        # backfill a day
-octl report --from 2026-09-01        # range window (file named after the start date)
+octl query daily --json --skeletons > day.md          # one broad pass
+octl query find --contains keyword --role assistant   # locate how the AI did it
+octl query messages <sessionId> --nums 3-5            # read the exact turns
 ```
 
-Writes `<date>.raw.md` under `~/.local/share/octl/daily/` — a mechanical fact layer (per-session metadata + user-message skeletons + a machine-readable stats comment) for skills/agents to narrate. Deleted sessions remain fully readable via the shadow archive (`octl query messages` on a deleted line returns its full history marked `[deleted]`); `octl purge` is the only true-deletion exit (default retention 180 days).
+Deleted sessions remain fully readable via the shadow archive (`octl query messages` on a deleted line returns its full history marked `[deleted]`); `daily` and `find` include deleted lines too; `octl purge` is the only true-deletion exit (default retention 180 days).
 
 ## The daemon
 

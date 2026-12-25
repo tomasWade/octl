@@ -13,7 +13,7 @@ description: >-
 
 你是 session 感知助手。六耳善聆音、知前后：**当下态**回答"它在干嘛"，**回顾态**回答"我干了什么"。全部感知走 octl（daemon 是唯一数据中心），禁止直读 `~/.local/share/opencode/opencode.db`。
 
-> 本 skill 是 octl `query` / `report` 命令的一个真实消费方示例：把机械事实层（snaps / daily / 底片）蒸馏成人类叙事。安装方式：把本目录整个拷到 `~/.config/opencode/skills/` 下即可。
+> 本 skill 是 octl `query` 命令的一个真实消费方示例：把机械事实层（snaps / daily 骨架 / find）蒸馏成人类叙事。安装方式：把本目录整个拷到 `~/.config/opencode/skills/` 下即可。
 
 # 当下态：它在干嘛
 
@@ -98,30 +98,43 @@ qwen-14b 下载        | BUSY    | aria2 37MB/约50GB，约剩 20 分钟
 
 日期格式 `2026-09-04`（本地时区）。换算前用 `date` 命令确认今天日期，别凭感觉猜。刚过午夜时"日报"应取 `--from <昨天>`（覆盖昨夜工作，to 缺省 now）。
 
-## 第二步：拿事实
+## 第二步：拿事实（一次宽扫）
 
 ```bash
-octl query daily --json            # 或带上一步换算好的 --date/--from/--to
+octl query daily --json --skeletons --skeleton-limit 100
 ```
 
 daemon 未运行时会报 `daemon unreachable`：提示用户先启动 daemon（`octl --daemon`，建议用 supervisor/systemd 托管）。
 
+`--skeletons` 让每条活跃 session 附带窗口内全部用户消息骨架（`skeleton[]` 字段）；`--skeleton-limit 100` 控制只取最忙 100 条线，防止上下文体量失控。**骨架在用户消息里**——每次主题切换都由用户的一条消息驱动，所以一次宽扫就能知道"这条线在干什么"。
+
 JSON 关键结构（`.daily`）：
 
 - `projects[]`：按 project 分组，每组有 `newSessions[]`、`activeSessions[]`（按消息数降序）、`archivedSessions[]`、`sessionCostSum`
-- 每个 active session：`msgCount`、`firstUserExcerpt`（起点）、`lastAssistantExcerpt`（停靠点）、`hasExcerpt`
+- 每个 active session：`msgCount`、`firstUserExcerpt`（起点）、`lastAssistantExcerpt`（停靠点）、`hasExcerpt`、`skeleton[]`（用户消息骨架，带时间戳）
 - `zombies[]`：闲置超 48h 且 30 天内动过的 session（悬着的事）
 - `stuckStates[]`：卡在权限确认或错误的 session（需要处理的；缺省即无）
 
-## 第三步：逐线拉骨架（无条件）
+## 第三步：按需深挖（骨架说不清的点）
 
-多主题 session 只看首末摘录必有盲区（一条线可能中途换过好几个主题）。**对 daily JSON 里每条 active session 无条件拉取用户消息骨架**——主题骨架在用户消息里，每次主题切换都由用户的一条消息驱动：
+骨架能回答"用户让干了什么"；**AI 是怎么做的、输出了什么**要按需深挖。两种路径：
+
+1. **sessionID 已知**（骨架就在该线的 `skeleton[]` 里）——直接读那一轮原文：
 
 ```bash
-octl query messages <sessionId> --user-only --nums all
+octl query messages <sessionId> --nums all        # 全文
+octl query messages <sessionId> --nums 3-5        # 只读某几轮
 ```
 
-不存在触发条件：不挑大 session、不挑可疑线，逐线全拉。判断材料 = 用户消息骨架（这条线干过什么、主题怎么漂移）+ daily JSON 里的 `lastAssistantExcerpt`（最后停在哪）。两者足以判定"闭环 / 悬着 / 半途"。
+2. **要按内容定位**（关键词不在用户话里 / 那条线被 --skeleton-limit 截掉 / 要反查 AI 侧输出）——先 find 再深读：
+
+```bash
+octl query find --contains <关键词>                     # 全史检索（含已删线）
+octl query find --contains <关键词> --role assistant    # 只搜 AI 输出
+octl query find --contains <关键词> --from <起> --to <止>  # 限定窗口
+```
+
+find 返回 session 级汇总（命中数 / 首末命中时间 / 首处片段 / `[deleted]` 标记），拿 sessionId 再走 `messages` 深读。判断材料 = 用户消息骨架（干了什么）+ 深挖到的 AI 原文（怎么做的）+ `lastAssistantExcerpt`（最后停在哪）。三者足以判定"闭环 / 悬着 / 半途"。
 
 ## 第四步：三问叙事（含兑现对照）
 
@@ -149,7 +162,7 @@ octl query messages <sessionId> --user-only --nums all
 窗口内统计：N 个方向活跃，M 个新开，K 个归档
 ```
 
-叙事完成后做两件事：**全文输出到会话** + **写入 `~/.local/share/octl/daily/<窗口起始日>.md`**（如 `2026-09-04.md`；同日重跑覆盖）。叙事文件与底片（`.raw.md`）、讣告（`deleted/`）同目录——底片是 daemon 自动写的机械事实层，叙事是你的判断层，人 grep 演变史时两者互补。
+叙事完成后做两件事：**全文输出到会话** + **写入 `~/.local/share/octl/daily/<窗口起始日>.md`**（如 `2026-09-04.md`；同日重跑覆盖）。叙事文件是你的判断层，octl 的骨架/find/messages 输出是事实层，人 grep 演变史时两者互补。
 
 叙事原则：
 
@@ -158,16 +171,11 @@ octl query messages <sessionId> --user-only --nums all
 - stuck 里的 PERMISSION 是有人（可能是用户自己忘了回）在等确认，永远值得点名
 - 周报窗口大时抓大放小：消息数极少的线一笔带过
 
-## 底片层（六耳可用的历史档案）
+## 历史档案（find 覆盖全史）
 
-daemon 会自动落盘机械事实层（`octl report` 可手动刷新）：
-
-- `daily/<date>.raw.md`：当日活跃线的元数据 + 用户消息骨架（覆盖写，最新即真相）
-- `daily/deleted/<date>.md`：被删 session 的全史讣告（追加写）
-
-用户问历史问题（"上周三 X 停在哪"、"被删的那条线聊过什么"）优先 grep 这两层；session 被删后 DB 查不到，但底片和讣告还在。
+用户问历史问题（"上周三 X 停在哪"、"被删的那条线聊过什么"）直接用 find：影子库保全了被删 session 的全史，session 被删后 DB 查不到，find 仍能命中（结果带 `[deleted]` 标记），再走 `messages` 读全史原文。
 
 ## 边界
 
 - session 的删除/发送/新建等操作：六耳目前**只感知不操作**，操作模式另行讨论——不要主动代跑任何 action 命令。
-- 叙事文件是六耳唯一可写文件（`daily/<date>.md`）；`.raw.md` 与 `deleted/` 是 octl 的领地，不要手改。
+- 叙事文件是六耳唯一可写文件（`daily/<date>.md`）；影子库（`shadow.db`）与 opencode 数据是 octl 的领地，不要手改。

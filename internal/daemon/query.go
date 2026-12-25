@@ -72,15 +72,23 @@ func QueryOnce(socketPath, method, sessionID string, timeout time.Duration) (*Re
 }
 
 // QueryDaily 是 "daily" 方法的 QueryOnce 变体：携带 [from, to) 时间窗口
-// （unix 毫秒）请求窗口内的活动聚合。
-func QueryDaily(socketPath string, from, to int64, timeout time.Duration) (*ResponseMsg, error) {
-	return doQueryOnce(socketPath, RequestMsg{Type: "request", Method: "daily", From: from, To: to}, timeout)
+// （unix 毫秒）请求窗口内的活动聚合；skeletons 为 true 时附带用户消息
+// 骨架（skeletonLimit<=0 = 全部活跃线）。
+func QueryDaily(socketPath string, from, to int64, skeletons bool, skeletonLimit int, timeout time.Duration) (*ResponseMsg, error) {
+	return doQueryOnce(socketPath, RequestMsg{
+		Type: "request", Method: "daily", From: from, To: to,
+		Skeletons: skeletons, SkeletonLimit: skeletonLimit,
+	}, timeout)
 }
 
-// QueryReport 是 "report" 方法的一次性封装：请求 daemon 生成 [from, to)
-// 窗口的底片并落盘。dirOverride 为空时 daemon 使用默认目录。
-func QueryReport(socketPath string, from, to int64, dirOverride string, timeout time.Duration) (*ResponseMsg, error) {
-	return doQueryOnce(socketPath, RequestMsg{Type: "request", Method: "report", From: from, To: to, Dir: dirOverride}, timeout)
+// QueryFind 是 "find" 方法的一次性封装：影子库内容检索（session 级汇总）。
+// contains / title 至少一个非空；from/to 为 0 表示不限窗口。
+func QueryFind(socketPath, contains, role, title, project string, from, to int64, limit int, timeout time.Duration) (*ResponseMsg, error) {
+	return doQueryOnce(socketPath, RequestMsg{
+		Type: "request", Method: "find",
+		Contains: contains, Role: role, Title: title, Project: project,
+		From: from, To: to, Limit: limit,
+	}, timeout)
 }
 
 // doQueryOnce 是 QueryOnce / QueryDaily 的公共核心：订阅握手 → 发送请求 →

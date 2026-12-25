@@ -6,6 +6,7 @@ package daemon
 
 import (
 	"fmt"
+	"log"
 	"sort"
 	"time"
 
@@ -380,4 +381,51 @@ func truncateRunes(s string, limit int) string {
 		return string(runes[:limit])
 	}
 	return string(runes[:limit-1]) + "…"
+}
+
+// ---------------------------------------------------------------------------
+// 骨架附加（daily --skeletons）：底片文件机制退役后，用户消息骨架经 wire
+// 直接随 daily digest 返回，落盘由消费方重定向自行决定。
+// ---------------------------------------------------------------------------
+
+// skeletonFn 返回骨架查询函数：影子库优先（含已删线的全史），未接入时
+// 退回 opencode DB。
+func (sm *StateManager) skeletonFn() func(sessionID string, from, to int64) ([]types.SkeletonEntry, error) {
+	if sm.shadowDB != nil {
+		return sm.shadowDB.UserSkeleton
+	}
+	return sm.db.GetUserSkeleton
+}
+
+// attachSkeletons 为 digest 的活跃 session 附带窗口内用户消息骨架。
+// limit>0 时按窗口消息数降序取前 N 条线——ActiveSessions 在
+// buildDailyDigest 里已按该序排好（各 project 内保持全局降序），顺序
+// 遍历扣减名额即可。两类线不消耗名额：骨架拉取失败的（记日志继续）与
+// 骨架为空的（窗口内没有用户消息，只有 assistant/synthetic 说话的线），
+// 名额顺延给后面的线。本函数目前恒返回 nil。
+func (sm *StateManager) attachSkeletons(digest *DailyDigest, limit int) error {
+	skeletonOf := sm.skeletonFn()
+	remaining := limit
+	for pi := range digest.Projects {
+		p := &digest.Projects[pi]
+		for si := range p.ActiveSessions {
+			if limit > 0 && remaining <= 0 {
+				return nil
+			}
+			s := &p.ActiveSessions[si]
+			skel, err := skeletonOf(s.SessionID, digest.From, digest.To)
+			if err != nil {
+				log.Printf("[daemon] daily: skeleton %s: %v", s.SessionID, err)
+				continue
+			}
+			if len(skel) == 0 {
+				continue // 空骨架不占名额（JSON 的 omitempty 反正也不会出现）
+			}
+			s.Skeleton = skel
+			if limit > 0 {
+				remaining--
+			}
+		}
+	}
+	return nil
 }

@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	_ "modernc.org/sqlite"
 
@@ -718,4 +719,203 @@ ORDER BY m.created_ms ASC, p.created_ms ASC`, skeletonPartLimit, sessionID, from
 	}
 	flush()
 	return out, rows.Err()
+}
+
+// ---------------------------------------------------------------------------
+// 内容检索（find）：部件文本 LIKE 匹配的 session 级汇总
+// ---------------------------------------------------------------------------
+
+// FindQuery 是 FindSessions 的过滤条件。零值字段表示"该维度不限"。
+type FindQuery struct {
+	// Contains 是部件文本子串（LIKE 匹配，ASCII 大小写不敏感；%/_/\ 按
+	// 字面转义）。空 = 不按内容过滤（仅 Title/Project 生效）。
+	Contains string
+	// Role 过滤消息角色："user" | "assistant"；空 = 全部（含 synthetic）。
+	Role string
+	// Title 是 session 标题子串；空 = 不限。
+	Title string
+	// ProjectID 是精确 project id；空 = 不限。
+	ProjectID string
+	// From/To 是消息时间窗口 [From, To)，unix ms；0 = 不限。
+	From, To int64
+	// Limit 是返回 session 数上限；<=0 = FindDefaultLimit。
+	Limit int
+}
+
+// FindHit 是 FindSessions 的单条结果：session 级命中汇总。
+type FindHit struct {
+	SessionID   string
+	Title       string
+	ProjectID   string
+	Deleted     bool
+	DeletedAtMs int64
+	// MatchCount 是内容检索（Contains 非空）时命中过滤条件的部件数；
+	// 仅标题检索没有部件级命中，恒为 0（排序退化为末次活动时间降序）。
+	MatchCount int
+	// First/LastMatchMs 是命中部件的首末时间；仅标题检索时为该线镜像
+	// 部件的首末时间（即活动时段）。
+	FirstMatchMs int64
+	LastMatchMs  int64
+	// Snippet 是首处命中的上下文片段（截断），便于消费方不二次请求即可
+	// 判断相关性。
+	Snippet string
+}
+
+// FindDefaultLimit 是 find 未指定 limit 时的返回 session 数上限。
+const FindDefaultLimit = 20
+
+// 片段截取参数：命中点前文保留 snippetBackRunes rune，整段最多
+// snippetRunes rune，越界侧加省略号。
+const (
+	snippetRunes     = 200
+	snippetBackRunes = 60
+)
+
+// likePattern 把用户输入转成整体子串匹配的 LIKE 模式：%/_/\ 三个通配符
+// 按 ESCAPE '\' 字面转义，保证关键词逐字匹配而不是被当通配符解释。
+func likePattern(s string) string {
+	var b strings.Builder
+	b.Grow(len(s) + 2)
+	b.WriteByte('%')
+	for _, r := range s {
+		switch r {
+		case '\\', '%', '_':
+			b.WriteByte('\\')
+		}
+		b.WriteRune(r)
+	}
+	b.WriteByte('%')
+	return b.String()
+}
+
+// FindSessions 按条件检索影子库：在 parts（text/reasoning 正文）上做 LIKE
+// 子串匹配，聚合到 session 级（命中数、首末命中时间、首处命中片段）。
+// 覆盖全史含已删线（Deleted 标记区分）。注意：命中要求该线有已镜像的
+// parts 行——仅有 session 元数据而无消息的线不出现。
+// 排序：内容检索（Contains 非空）按命中数降序、末次命中时间降序；仅
+// 标题检索没有部件级命中（MatchCount 恒 0），退化为按末次活动时间降序。
+func (d *DB) FindSessions(q FindQuery) ([]FindHit, error) {
+	limit := q.Limit
+	if limit <= 0 {
+		limit = FindDefaultLimit
+	}
+	var pattern, titlePattern string
+	if q.Contains != "" {
+		pattern = likePattern(q.Contains)
+	}
+	if q.Title != "" {
+		titlePattern = likePattern(q.Title)
+	}
+	order := `ORDER BY n DESC, MAX(p.created_ms) DESC`
+	if q.Contains == "" {
+		order = `ORDER BY MAX(p.created_ms) DESC`
+	}
+	rows, err := d.db.Query(`
+SELECT s.id, s.title, s.project_id, s.deleted_at_ms, COUNT(*) AS n,
+       MIN(p.created_ms), MAX(p.created_ms)
+FROM parts p
+JOIN messages m ON m.id = p.message_id
+JOIN sessions s ON s.id = p.session_id
+WHERE (? = '' OR p.text LIKE ? ESCAPE '\')
+  AND (? = '' OR m.role = ?)
+  AND (? = '' OR s.title LIKE ? ESCAPE '\')
+  AND (? = '' OR s.project_id = ?)
+  AND (? = 0 OR p.created_ms >= ?)
+  AND (? = 0 OR p.created_ms < ?)
+GROUP BY s.id
+`+order+`
+LIMIT ?`,
+		q.Contains, pattern, q.Role, q.Role, q.Title, titlePattern,
+		q.ProjectID, q.ProjectID, q.From, q.From, q.To, q.To, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []FindHit
+	for rows.Next() {
+		var h FindHit
+		if err := rows.Scan(&h.SessionID, &h.Title, &h.ProjectID, &h.DeletedAtMs,
+			&h.MatchCount, &h.FirstMatchMs, &h.LastMatchMs); err != nil {
+			return nil, err
+		}
+		h.Deleted = h.DeletedAtMs != 0
+		if q.Contains == "" {
+			// 仅标题检索：COUNT(*) 是该线镜像部件总数，不是命中数，置 0。
+			h.MatchCount = 0
+		}
+		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		s, err := d.findSnippet(q, out[i].SessionID)
+		if err != nil {
+			return nil, err
+		}
+		out[i].Snippet = s
+	}
+	return out, nil
+}
+
+// findSnippet 取 session 内首条命中部件的文本（与主查询同一套内容过滤
+// 口径：contains/role/窗口；Title/Project 已在主查询定位过，session_id
+// 限定范围后无需重复）。
+func (d *DB) findSnippet(q FindQuery, sessionID string) (string, error) {
+	var pattern string
+	if q.Contains != "" {
+		pattern = likePattern(q.Contains)
+	}
+	var text string
+	err := d.db.QueryRow(`
+SELECT p.text
+FROM parts p
+JOIN messages m ON m.id = p.message_id
+WHERE p.session_id = ?
+  AND (? = '' OR p.text LIKE ? ESCAPE '\')
+  AND (? = '' OR m.role = ?)
+  AND (? = 0 OR p.created_ms >= ?)
+  AND (? = 0 OR p.created_ms < ?)
+ORDER BY p.created_ms ASC
+LIMIT 1`,
+		sessionID, q.Contains, pattern, q.Role, q.Role, q.From, q.From, q.To, q.To).Scan(&text)
+	if err == sql.ErrNoRows {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	return cutSnippet(text, q.Contains), nil
+}
+
+// cutSnippet 截取 text 中关键词首处命中附近的片段：命中点前留
+// snippetBackRunes rune，整段最多 snippetRunes rune，越界侧加省略号。
+// 关键词定位不到（大小写折叠口径与 LIKE 有差）时取开头 snippetRunes。
+func cutSnippet(text, keyword string) string {
+	runes := []rune(text)
+	if len(runes) <= snippetRunes {
+		return text
+	}
+	start := 0
+	if keyword != "" {
+		if idx := strings.Index(strings.ToLower(text), strings.ToLower(keyword)); idx >= 0 {
+			start = utf8.RuneCountInString(text[:idx]) - snippetBackRunes
+			if start < 0 {
+				start = 0
+			}
+		}
+	}
+	end := start + snippetRunes
+	if end > len(runes) {
+		end = len(runes)
+	}
+	var b strings.Builder
+	if start > 0 {
+		b.WriteString("…")
+	}
+	b.WriteString(string(runes[start:end]))
+	if end < len(runes) {
+		b.WriteString("…")
+	}
+	return b.String()
 }
