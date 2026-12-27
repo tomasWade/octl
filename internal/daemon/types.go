@@ -141,16 +141,18 @@ type RequestMsg struct {
 
 // ResponseMsg is sent by the daemon in response to a RequestMsg.
 type ResponseMsg struct {
-	Type     string              `json:"type"`
-	ID       string              `json:"id"`
-	Ok       bool                `json:"ok"`
-	Error    string              `json:"error,omitempty"`
-	States   []SessionState      `json:"states,omitempty"`
-	Projects []SidebarProject    `json:"projects,omitempty"`
-	Messages []MessagePart       `json:"messages,omitempty"`
-	Daily    *DailyDigest        `json:"daily,omitempty"`
-	Find     []FindSessionResult `json:"find,omitempty"`
-	Archive  []ArchiveSessionRef `json:"archive,omitempty"` // "archiveSessions"：影子库全量引用（含已删线）
+	Type     string           `json:"type"`
+	ID       string           `json:"id"`
+	Ok       bool             `json:"ok"`
+	Error    string           `json:"error,omitempty"`
+	States   []SessionState   `json:"states,omitempty"`
+	Projects []SidebarProject `json:"projects,omitempty"`
+	Messages []MessagePart    `json:"messages,omitempty"`
+	Daily    *DailyDigest     `json:"daily,omitempty"`
+	// Find 无 omitempty：按 wire 契约列表字段永远发 []（不发 null/缺键），
+	// 零命中时消费方拿到的也是空数组而非缺失键。
+	Find    []FindSessionResult `json:"find"`
+	Archive []ArchiveSessionRef `json:"archive,omitempty"` // "archiveSessions"：影子库全量引用（含已删线）
 }
 
 // ---------------------------------------------------------------------------

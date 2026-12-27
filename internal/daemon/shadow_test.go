@@ -643,6 +643,15 @@ func TestHandleRequest_Find(t *testing.T) {
 			t.Errorf("find = %d hits, want 1", len(resp.Find))
 		}
 	})
+	t.Run("no match returns empty find array", func(t *testing.T) {
+		// wire 契约：Find 无 omitempty，零命中也必须发 "find":[] 而非缺键。
+		buf := &bytes.Buffer{}
+		cl := &clientConn{enc: json.NewEncoder(buf)}
+		sm.handleRequestMsg(cl, RequestMsg{Type: "request", Method: "find", ID: "f9", Contains: "不存在的词"})
+		if !bytes.Contains(buf.Bytes(), []byte(`"find":[]`)) {
+			t.Errorf("零命中应发 find:[], got %s", buf.String())
+		}
+	})
 	t.Run("deleted line still searchable", func(t *testing.T) {
 		sm.shadowMarkDeleted([]string{"s1"})
 		resp := decode(RequestMsg{Type: "request", Method: "find", ID: "f8", Contains: "TosPut"})

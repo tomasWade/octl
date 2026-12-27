@@ -450,11 +450,14 @@ func runQueryFind(socketPath string, timeout time.Duration, asJSON bool, contain
 	if !resp.Ok {
 		return queryFatal(errors.New(resp.Error))
 	}
+	// 旧 daemon（不认识 find 方法）会回 unknown method 错误走不到这里；
+	// 新 daemon 零命中时 find 恒为 []（wire 契约），nil 仅出现在异常对端，
+	// 按空结果处理。
+	if resp.Find == nil {
+		resp.Find = []daemon.FindSessionResult{}
+	}
 	if asJSON {
 		return printQueryJSON(resp)
-	}
-	if resp.Find == nil {
-		return queryFatal(errors.New("daemon 应答缺少 find 数据"))
 	}
 	renderFind(os.Stdout, resp.Find)
 	return queryExitOK
